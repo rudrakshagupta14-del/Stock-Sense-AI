@@ -1,0 +1,33 @@
+
+# =====================================
+# STOCKSENSE AI - REQUIREMENTS
+# =====================================
+
+# Data manipulation and numerical computing
+pandas
+numpy
+scipy
+
+# Data visualization
+matplotlib
+seaborn
+plotly
+
+# Machine Learning
+scikit-learn
+xgboost
+statsmodels
+joblib
+
+# Dashboard
+streamlit
+
+# Data collection and API integration
+requests
+
+# Jupyter Notebook support
+jupyter
+ipykernel
+
+# Excel and CSV support
+openpyxl

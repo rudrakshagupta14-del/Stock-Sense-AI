@@ -1,0 +1,50 @@
+
+# ==========================================
+# STOCKSENSE AI - PYTHON BACKEND
+# ==========================================
+
+# Backend framework
+fastapi
+uvicorn[standard]
+pydantic
+pydantic-settings
+
+# Data processing
+pandas
+numpy
+scipy
+
+# Machine Learning
+scikit-learn
+xgboost
+statsmodels
+joblib
+
+# Data visualization / analysis
+matplotlib
+seaborn
+plotly
+
+# Database integration (for later)
+sqlalchemy
+psycopg[binary]
+alembic
+
+# API communication
+requests
+httpx
+python-multipart
+
+# Environment variables
+python-dotenv
+
+# Security and authentication (future)
+python-jose[cryptography]
+passlib[bcrypt]
+
+# Testing
+pytest
+pytest-cov
+
+# Utilities
+openpyxl
