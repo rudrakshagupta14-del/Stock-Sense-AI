@@ -235,52 +235,119 @@ NOTEBOOK_DIR = BASE_DIR / "Notebook"
 FEATURES_PATH = NOTEBOOK_DIR / "stocksense_features.csv"
 NIFTY_PATH = NOTEBOOK_DIR / "NIFTY 50.csv"
 
+
 @st.cache_data
-def load_data(features_mtime, nifty_mtime):
-    """Load stock features and benchmark data with validated dates/numeric columns."""
+def load_data():
+
     df = pd.read_csv(FEATURES_PATH)
     df.columns = df.columns.str.strip()
 
-    required_stock_columns = ["Date", "Symbol", "Close Price", "Daily Return"]
-    missing_stock_columns = [c for c in required_stock_columns if c not in df.columns]
-    if missing_stock_columns:
-        raise ValueError(f"Stock feature file is missing columns: {missing_stock_columns}")
-
     df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
-    for column in ["Close Price", "Daily Return"]:
-        df[column] = pd.to_numeric(df[column], errors="coerce")
+    df["Close Price"] = pd.to_numeric(
+        df["Close Price"], errors="coerce"
+    )
+    df["Daily Return"] = pd.to_numeric(
+        df["Daily Return"], errors="coerce"
+    )
 
     df = df.dropna(subset=["Date", "Symbol", "Close Price"])
-    df = df.sort_values(["Symbol", "Date"])
-    df = df.drop_duplicates(subset=["Symbol", "Date"], keep="last")
+    df = df.sort_values(["Symbol", "Date"]).copy()
 
+    # Load existing NIFTY CSV from Notebook folder
     nifty = pd.read_csv(NIFTY_PATH)
     nifty.columns = nifty.columns.str.strip()
 
-    required_nifty_columns = ["Date", "Close"]
-    missing_nifty_columns = [c for c in required_nifty_columns if c not in nifty.columns]
-    if missing_nifty_columns:
-        raise ValueError(f"NIFTY file is missing columns: {missing_nifty_columns}")
+    # Supports both ISO dates and dates such as 27-Dec-2021
+    nifty["Date"] = pd.to_datetime(
+        nifty["Date"], errors="coerce"
+    )
 
-    # Supports ISO dates (YYYY-MM-DD) and older NSE dates (DD-Mon-YYYY).
-    nifty["Date"] = pd.to_datetime(nifty["Date"], errors="coerce", dayfirst=True)
-    nifty["Close"] = pd.to_numeric(nifty["Close"], errors="coerce")
+    nifty["Close"] = pd.to_numeric(
+        nifty["Close"], errors="coerce"
+    )
 
     nifty = nifty.dropna(subset=["Date", "Close"])
-    nifty = nifty.sort_values("Date")
-    nifty = nifty.drop_duplicates(subset=["Date"], keep="last").reset_index(drop=True)
-    nifty["NIFTY Daily Return"] = nifty["Close"].pct_change() * 100
+    nifty = nifty.sort_values("Date").drop_duplicates(
+        subset=["Date"]
+    ).copy()
 
-    if df.empty:
-        raise ValueError("Stock feature dataset has no valid rows after date/price cleaning.")
-    if nifty.empty or len(nifty) < 2:
-        raise ValueError("NIFTY dataset has insufficient valid rows to calculate daily returns.")
+    # NIFTY market features
+    nifty["NIFTY Daily Return"] = (
+        nifty["Close"].pct_change() * 100
+    )
+
+    nifty["NIFTY_Return_Lag_1"] = (
+        nifty["NIFTY Daily Return"].shift(1)
+    )
+
+    nifty["NIFTY_Volatility_20"] = (
+        nifty["NIFTY Daily Return"].rolling(20).std()
+    )
+
+    # Remove older copies of market-derived columns before merging.
+    # Otherwise pandas creates *_x and *_y columns, causing KeyError
+    # when the code later requests the original column names.
+    market_feature_columns = [
+        "NIFTY Daily Return",
+        "NIFTY_Return_Lag_1",
+        "NIFTY_Volatility_20",
+        "Excess_Return_vs_NIFTY",
+        "Rolling_Beta_60",
+    ]
+    df = df.drop(
+        columns=[
+            column for column in market_feature_columns
+            if column in df.columns
+        ],
+        errors="ignore"
+    )
+
+    # Merge freshly calculated NIFTY features into stock data.
+    nifty_features = nifty[
+        [
+            "Date",
+            "NIFTY Daily Return",
+            "NIFTY_Return_Lag_1",
+            "NIFTY_Volatility_20"
+        ]
+    ]
+
+    df = df.merge(
+        nifty_features,
+        on="Date",
+        how="left",
+        validate="many_to_one"
+    )
+
+    # Relative performance against NIFTY
+    df["Excess_Return_vs_NIFTY"] = (
+        df["Daily Return"] - df["NIFTY Daily Return"]
+    )
+
+    # Rolling beta for each stock
+    df["Rolling_Beta_60"] = np.nan
+
+    for symbol, group in df.groupby("Symbol", sort=False):
+
+        stock_returns = group["Daily Return"] / 100
+        market_returns = group["NIFTY Daily Return"] / 100
+
+        rolling_cov = stock_returns.rolling(
+            60, min_periods=30
+        ).cov(market_returns)
+
+        rolling_var = market_returns.rolling(
+            60, min_periods=30
+        ).var()
+
+        df.loc[group.index, "Rolling_Beta_60"] = (
+            rolling_cov / rolling_var.replace(0, np.nan)
+        )
 
     return df, nifty
-
-
 try:
-    df, nifty = load_data(FEATURES_PATH.stat().st_mtime, NIFTY_PATH.stat().st_mtime)
+    df, nifty = load_data()
+
 except Exception as e:
     st.error(f"Unable to load project data: {e}")
     st.stop()
@@ -292,18 +359,7 @@ except Exception as e:
 stocks = sorted(df["Symbol"].unique())
 
 # Features expected by the trained FastAPI model (keep this order unchanged).
-ML_FEATURES = [
-    "Daily Return",
-    "SMA_5", "SMA_20", "SMA_50",
-    "EMA_5", "EMA_20", "EMA_50",
-    "RSI_14",
-    "MACD", "MACD_Signal", "MACD_Histogram",
-    "Volatility_5", "Volatility_20",
-    "BB_Width",
-    "Return_Lag_1", "Return_Lag_2", "Return_Lag_3",
-    "Return_Lag_4", "Return_Lag_5",
-    "Volume_Change_%", "Volume_SMA_20", "Relative_Volume"
-]
+ML_FEATURES = ['Daily Return', 'SMA_5', 'SMA_20', 'SMA_50', 'EMA_5', 'EMA_20', 'EMA_50', 'RSI_14', 'MACD', 'MACD_Signal', 'MACD_Histogram', 'Volatility_5', 'Volatility_20', 'BB_Width', 'Return_Lag_1', 'Return_Lag_2', 'Return_Lag_3', 'Return_Lag_4', 'Return_Lag_5', 'Volume_Change_%', 'Volume_SMA_20', 'Relative_Volume', 'NIFTY Daily Return', 'NIFTY_Return_Lag_1', 'NIFTY_Volatility_20', 'Excess_Return_vs_NIFTY', 'Rolling_Beta_60']
 
 API_URL = "http://127.0.0.1:8000"
 
@@ -314,13 +370,6 @@ returns = df.pivot(
 )
 
 returns = returns.dropna(subset=stocks)
-
-if returns.empty:
-    st.error(
-        "No complete dates are available across all selected stocks. "
-        "Check stocksense_features.csv for matching dates and missing Daily Return values."
-    )
-    st.stop()
 
 returns["Portfolio Return"] = returns[stocks].mean(axis=1)
 
@@ -334,18 +383,11 @@ comparison = pd.merge(
     nifty[["Date", "NIFTY Daily Return"]],
     left_index=True,
     right_on="Date",
-    how="inner",
-    validate="one_to_one"
+    how="inner"
 )
 
-# The merge can leave the original portfolio date index alongside the Date column.
-# Reset it to avoid pandas treating Date as both an index level and a column.
-comparison = (
-    comparison
-    .dropna(subset=["Date", "Portfolio Return", "NIFTY Daily Return"])
-    .sort_values("Date")
-    .reset_index(drop=True)
-)
+comparison = comparison.reset_index(drop=True)
+comparison = comparison.dropna().sort_values(by="Date")
 
 comparison["Portfolio Cumulative"] = (
     (1 + comparison["Portfolio Return"] / 100).cumprod() - 1
@@ -588,6 +630,7 @@ elif page == "Stock Analysis":
     indicator_left, indicator_right = st.columns(2, gap="large")
 
     with indicator_left:
+        with indicator_left:
         # RSI
             st.subheader("Relative Strength Index (RSI)")
 
@@ -747,6 +790,14 @@ elif page == "ML Predictions":
 
     st.caption("The model uses the latest available feature values to estimate the next trading day's movement.")
 
+    investment_amount = st.number_input(
+        "Investment amount for illustration (₹)",
+        min_value=100.0,
+        value=10000.0,
+        step=500.0,
+        key="ml_investment_amount"
+    )
+
     if st.button("Generate Prediction", type="primary", key="generate_ml_prediction"):
         feature_payload = {feature: float(latest_ml[feature]) for feature in ML_FEATURES}
 
@@ -766,7 +817,23 @@ elif page == "ML Predictions":
             st.subheader("Model Output")
             result1, result2 = st.columns(2)
             result1.metric("Predicted Direction", direction)
-            result2.metric("Predicted Next-Day Return", f"{predicted_return:.3f}%")
+            result2.metric("Predicted Next-Day Return", f"{predicted_return:+.3f}%")
+
+            # Convert the predicted percentage return into an illustrative price/value estimate.
+            latest_close = float(latest_ml["Close Price"])
+            predicted_next_price = latest_close * (1 + predicted_return / 100)
+            estimated_value = float(investment_amount) * (1 + predicted_return / 100)
+            estimated_pnl = estimated_value - float(investment_amount)
+
+            st.subheader("Estimated Money Outcome")
+            money1, money2, money3 = st.columns(3)
+            money1.metric("Estimated Next-Day Price", f"₹{predicted_next_price:,.2f}")
+            money2.metric("Estimated Investment Value", f"₹{estimated_value:,.2f}")
+            money3.metric(
+                "Estimated Profit / Loss",
+                f"₹{estimated_pnl:+,.2f}",
+                delta=f"{predicted_return:+.3f}%"
+            )
 
             if probabilities:
                 st.subheader("Direction Probabilities")
@@ -776,8 +843,9 @@ elif page == "ML Predictions":
                 st.progress(float(np.clip(probabilities.get(direction, 0.0), 0.0, 1.0)))
 
             st.caption(
-                "The return estimate is expressed in percentage points, matching the dataset's Daily Return scale. "
-                "Direction probabilities are model scores and may not be well calibrated."
+                "Money figures are illustrative calculations from the model's predicted return, assuming the full "
+                "amount is invested in this one stock. They exclude brokerage, taxes, slippage and other costs. "
+                "They are not actual or guaranteed returns. Direction probabilities are model scores and may not be calibrated."
             )
 
         except requests.exceptions.ConnectionError:
@@ -1008,6 +1076,7 @@ elif page == "Market Overview":
     market_left, market_right = st.columns(2, gap="large")
 
     with market_left:
+        with market_left:
         # 3. STOCK PERFORMANCE RANKING
 
             st.subheader("Stock Performance Ranking")
@@ -1076,6 +1145,7 @@ elif page == "Market Overview":
     corr_left, corr_right = st.columns(2, gap="large")
 
     with corr_left:
+        with corr_left:
         # 5. CORRELATION HEATMAP
 
             st.subheader("Stock Return Correlation")
@@ -1264,42 +1334,37 @@ elif page == "Portfolio":
     # PORTFOLIO VS NIFTY
     st.subheader("Portfolio vs NIFTY 50")
 
-    if comparison.empty:
-        st.warning(
-            "No overlapping trading dates were found between the stock portfolio "
-            "and NIFTY 50 data. Check that both datasets cover the same period."
-        )
-    else:
-        comparison_fig = go.Figure()
+    comparison_fig = go.Figure()
 
-        comparison_fig.add_trace(go.Scatter(
-            x=comparison["Date"],
-            y=comparison["Portfolio Cumulative"],
-            name="StockSense Portfolio",
-            line=dict(color="#3B82F6", width=3)
-        ))
+    comparison_fig.add_trace(go.Scatter(
+        x=comparison["Date"],
+        y=comparison["Portfolio Cumulative"],
+        name="StockSense Portfolio",
+        line=dict(color="#3B82F6", width=3)
+    ))
 
-        comparison_fig.add_trace(go.Scatter(
-            x=comparison["Date"],
-            y=comparison["NIFTY Cumulative"],
-            name="NIFTY 50",
-            line=dict(color="#F59E0B", width=3)
-        ))
+    comparison_fig.add_trace(go.Scatter(
+        x=comparison["Date"],
+        y=comparison["NIFTY Cumulative"],
+        name="NIFTY 50",
+        line=dict(color="#F59E0B", width=3)
+    ))
 
-        comparison_fig.update_layout(
-            template="plotly_dark",
-            paper_bgcolor="#081326",
-            plot_bgcolor="#0B1930",
-            height=400,
-            xaxis_title="Date",
-            yaxis_title="Cumulative Return (%)"
-        )
+    comparison_fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#081326",
+        plot_bgcolor="#0B1930",
+        height=400,
+        xaxis_title="Date",
+        yaxis_title="Cumulative Return (%)"
+    )
 
-        render_chart(comparison_fig)
+    render_chart(comparison_fig)
 
     portfolio_left, portfolio_right = st.columns(2, gap="large")
 
     with portfolio_left:
+        with portfolio_left:
         # ASSET ALLOCATION
             st.subheader("Portfolio Allocation")
 
@@ -1439,13 +1504,6 @@ elif page == "Risk Analytics":
         subset=["Portfolio Return", "NIFTY Daily Return"]
     ).copy()
 
-    if len(risk_data) < 2:
-        st.warning(
-            "Risk analytics needs at least two matching daily observations "
-            "between your portfolio and NIFTY 50. Check the date overlap."
-        )
-        st.stop()
-
     portfolio_returns = risk_data["Portfolio Return"]
     nifty_returns = risk_data["NIFTY Daily Return"]
 
@@ -1543,6 +1601,7 @@ elif page == "Risk Analytics":
     risk_left, risk_right = st.columns(2, gap="large")
 
     with risk_left:
+        with risk_left:
         # 7. PORTFOLIO DRAWDOWN
             st.subheader("Historical Portfolio Drawdown")
             st.markdown('<div class="section-note">Peak-to-trough decline across the matched portfolio history.</div>', unsafe_allow_html=True)

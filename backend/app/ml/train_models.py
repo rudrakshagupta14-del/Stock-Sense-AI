@@ -14,20 +14,7 @@ ARTIFACT_DIR = PROJECT_ROOT / "backend" / "app" / "ml" / "artifacts"
 MODEL_PATH = ARTIFACT_DIR / "stocksense_models.joblib"
 METADATA_PATH = ARTIFACT_DIR / "model_metadata.json"
 
-FEATURES = [
-    "Daily Return",
-    "SMA_5", "SMA_20", "SMA_50",
-    "EMA_5", "EMA_20", "EMA_50",
-    "RSI_14",
-    "MACD", "MACD_Signal", "MACD_Histogram",
-    "Volatility_5", "Volatility_20",
-    "BB_Width",
-    "Return_Lag_1", "Return_Lag_2",
-    "Return_Lag_3", "Return_Lag_4", "Return_Lag_5",
-    "Volume_Change_%",
-    "Volume_SMA_20",
-    "Relative_Volume",
-]
+FEATURES = ['Daily Return', 'SMA_5', 'SMA_20', 'SMA_50', 'EMA_5', 'EMA_20', 'EMA_50', 'RSI_14', 'MACD', 'MACD_Signal', 'MACD_Histogram', 'Volatility_5', 'Volatility_20', 'BB_Width', 'Return_Lag_1', 'Return_Lag_2', 'Return_Lag_3', 'Return_Lag_4', 'Return_Lag_5', 'Volume_Change_%', 'Volume_SMA_20', 'Relative_Volume', 'NIFTY Daily Return', 'NIFTY_Return_Lag_1', 'NIFTY_Volatility_20', 'Excess_Return_vs_NIFTY', 'Rolling_Beta_60']
 
 
 def main():
@@ -106,7 +93,7 @@ def main():
     joblib.dump(bundle, MODEL_PATH)
 
     metadata = {
-        "model_version": "1.0",
+        "model_version": "1.1",
         "classifier": "RandomForestClassifier",
         "regressor": "RandomForestRegressor",
         "features": FEATURES,
