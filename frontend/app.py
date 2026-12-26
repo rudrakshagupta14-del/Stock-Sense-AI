@@ -23,118 +23,166 @@ st.set_page_config(
 st.markdown("""
 <style>
     :root {
-        --bg: #07111f;
-        --panel: #101f33;
-        --panel-2: #142840;
-        --border: #233b56;
-        --muted: #91a4ba;
-        --text: #edf4ff;
-        --blue: #4ea1ff;
-        --green: #35c99a;
-        --red: #ff667a;
+        --bg: #07121f;
+        --surface: #0d1b2b;
+        --surface-raised: #12263a;
+        --border: rgba(148, 181, 211, .16);
+        --muted: #91a6bb;
+        --text: #edf5fb;
+        --teal: #36d6c2;
+        --green: #43d19e;
+        --red: #ff7185;
     }
 
     .stApp {
         background:
-            radial-gradient(circle at 85% 0%, rgba(44, 105, 173, .16), transparent 28%),
-            linear-gradient(180deg, #07111f 0%, #091727 100%);
+            radial-gradient(ellipse at 82% 0%, rgba(35, 126, 133, .13), transparent 32%),
+            linear-gradient(145deg, #07121f 0%, #091827 52%, #0b1b2a 100%);
         color: var(--text);
     }
 
-    [data-testid="stHeader"] { background: rgba(7,17,31,.88); }
+    [data-testid="stHeader"] {
+        background: rgba(7, 18, 31, .88);
+        border-bottom: 1px solid rgba(148, 181, 211, .08);
+    }
+
     [data-testid="stMainBlockContainer"] {
-        max-width: 1500px;
-        padding-top: 2rem;
-        padding-bottom: 3rem;
+        max-width: 1540px;
+        padding: 2.1rem 2.4rem 3.5rem;
     }
 
     [data-testid="stSidebar"] {
-        background: linear-gradient(180deg, #0c1b2d 0%, #0a1727 100%);
+        background: linear-gradient(180deg, #0b1a29 0%, #091522 100%);
         border-right: 1px solid var(--border);
     }
-    [data-testid="stSidebar"] > div { padding-top: 1.5rem; }
-    [data-testid="stSidebar"] [data-testid="stRadio"] label {
-        padding: .45rem .55rem;
-        border-radius: 9px;
+    [data-testid="stSidebar"] > div { padding: 1.6rem 1rem 1.2rem; }
+    [data-testid="stSidebar"] [data-testid="stRadio"] > label {
+        color: #8198ad;
+        font-size: .72rem;
+        font-weight: 750;
+        letter-spacing: .12em;
+        padding: 0 .35rem .65rem;
+    }
+    [data-testid="stSidebar"] [role="radiogroup"] { gap: .28rem; }
+    [data-testid="stSidebar"] [role="radiogroup"] label {
+        border: 1px solid transparent;
+        border-radius: 11px;
+        padding: .62rem .72rem;
+        transition: background .18s ease, border-color .18s ease;
+    }
+    [data-testid="stSidebar"] [role="radiogroup"] label:hover {
+        background: rgba(54, 214, 194, .07);
+        border-color: rgba(54, 214, 194, .15);
+    }
+    [data-testid="stSidebar"] [role="radiogroup"] label[data-checked="true"] {
+        background: linear-gradient(100deg, rgba(54, 214, 194, .16), rgba(54, 214, 194, .045));
+        border-color: rgba(54, 214, 194, .28);
     }
 
     h1 {
         color: var(--text) !important;
-        font-size: 2rem !important;
-        font-weight: 750 !important;
-        letter-spacing: -.035em;
-        margin-bottom: .2rem !important;
+        font-size: 2.25rem !important;
+        font-weight: 780 !important;
+        letter-spacing: -.045em;
+        margin: 0 0 .25rem !important;
     }
-    h2, h3 { color: var(--text) !important; letter-spacing: -.02em; }
-    h2 { font-size: 1.28rem !important; font-weight: 680 !important; }
-    h3 { font-size: 1.05rem !important; font-weight: 650 !important; }
+    h2, h3 { color: var(--text) !important; letter-spacing: -.025em; }
+    h2 { font-size: 1.35rem !important; font-weight: 720 !important; }
+    h3 { font-size: 1.08rem !important; font-weight: 680 !important; }
     p, label, .stCaption { color: var(--muted); }
 
     [data-testid="stMetric"] {
-        background: linear-gradient(145deg, #142943 0%, #102238 100%);
-        border: 1px solid #294765;
-        padding: 17px 19px;
-        border-radius: 14px;
+        background: linear-gradient(145deg, rgba(20, 43, 62, .98), rgba(13, 31, 47, .98));
+        border: 1px solid rgba(115, 160, 190, .2);
+        border-radius: 16px;
+        padding: 1.1rem 1.25rem;
         min-height: 112px;
-        box-shadow: 0 8px 24px rgba(0,0,0,.12);
+        box-shadow: 0 12px 28px rgba(0, 0, 0, .14);
+        position: relative;
+        overflow: hidden;
     }
-    [data-testid="stMetricLabel"] { color: #a9bdd3 !important; font-size: .82rem; }
+    [data-testid="stMetric"]:before {
+        content: "";
+        position: absolute;
+        top: 0; left: 0; right: 0;
+        height: 2px;
+        background: linear-gradient(90deg, var(--teal), rgba(54, 214, 194, 0));
+        opacity: .75;
+    }
+    [data-testid="stMetricLabel"] {
+        color: #9bb1c5 !important;
+        font-size: .82rem !important;
+        font-weight: 600 !important;
+    }
     [data-testid="stMetricValue"] {
-        color: #f2f7ff !important;
-        font-weight: 720;
-        font-size: 1.75rem !important;
+        color: #f2f8fc !important;
+        font-size: 1.85rem !important;
+        font-weight: 760 !important;
+        letter-spacing: -.035em;
     }
     [data-testid="stMetricDelta"] { font-size: .8rem; }
 
-    [data-testid="stVerticalBlock"] { gap: 1rem; }
+    [data-testid="stVerticalBlock"] { gap: .95rem; }
     [data-testid="stPlotlyChart"] {
-        background: #0d1d30;
-        border: 1px solid #203b57;
-        border-radius: 14px;
-        padding: 8px 8px 2px 8px;
+        background: rgba(13, 29, 44, .72);
+        border: 1px solid rgba(115, 160, 190, .16);
+        border-radius: 16px;
+        padding: .35rem .45rem .1rem;
+        overflow: hidden;
     }
     [data-testid="stDataFrame"], [data-testid="stTable"] {
-        border: 1px solid #233b56;
-        border-radius: 12px;
+        border: 1px solid var(--border);
+        border-radius: 13px;
         overflow: hidden;
     }
     [data-testid="stSelectbox"] > div > div,
     [data-testid="stNumberInput"] > div > div {
-        background: #102238;
-        border-color: #294765;
-        border-radius: 10px;
+        background: #10263a;
+        border-color: rgba(115, 160, 190, .24);
+        border-radius: 11px;
     }
     [data-testid="stExpander"] {
-        border: 1px solid #233b56;
-        border-radius: 12px;
-        background: rgba(16,31,51,.55);
+        border: 1px solid var(--border);
+        border-radius: 13px;
+        background: rgba(13, 29, 44, .55);
     }
-    hr { border-color: #233b56 !important; }
+    hr { border-color: rgba(148, 181, 211, .15) !important; }
+
     .eyebrow {
-        color: #66adff;
+        color: var(--teal);
         text-transform: uppercase;
-        letter-spacing: .13em;
-        font-size: .70rem;
-        font-weight: 750;
-        margin-bottom: .35rem;
+        letter-spacing: .17em;
+        font-size: .68rem;
+        font-weight: 800;
+        margin-bottom: .48rem;
     }
     .page-subtitle {
-        color: #91a4ba;
-        font-size: .92rem;
-        margin-top: -.15rem;
-        margin-bottom: .9rem;
+        color: #9aafc1;
+        font-size: .94rem;
+        margin: .15rem 0 1.2rem;
+        max-width: 850px;
+        line-height: 1.55;
     }
     .section-note {
-        color: #8298b0;
+        color: #8299ad;
         font-size: .78rem;
         margin-top: -.55rem;
     }
     div.stButton > button {
-        border-radius: 10px;
-        border: 1px solid #35618a;
-        background: #153657;
-        color: #eaf4ff;
+        border-radius: 11px;
+        border: 1px solid rgba(54, 214, 194, .35);
+        background: linear-gradient(100deg, #12645f, #124b59);
+        color: #f1fffc;
+        font-weight: 700;
+        padding: .55rem 1.1rem;
+        transition: all .18s ease;
     }
+    div.stButton > button:hover {
+        border-color: rgba(54, 214, 194, .7);
+        background: linear-gradient(100deg, #16766f, #155b68);
+        color: white;
+    }
+    [data-testid="stAlert"] { border-radius: 13px; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -152,7 +200,8 @@ def render_chart(fig, height=None):
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         font=dict(family="Inter, Segoe UI, sans-serif", color="#c8d6e5", size=11),
-        margin=dict(l=18, r=18, t=34, b=18),
+        margin=dict(l=42, r=24, t=48, b=42),
+        autosize=True,
         hoverlabel=dict(
             bgcolor="#142943", bordercolor="#355575",
             font=dict(color="#f2f7ff")
@@ -173,7 +222,7 @@ def render_chart(fig, height=None):
     if height is not None:
         layout["height"] = height
     fig.update_layout(**layout)
-    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False, "responsive": True, "scrollZoom": False})
 
 
 # ==========================================
@@ -292,6 +341,7 @@ comparison["NIFTY Cumulative"] = (
 with st.sidebar:
 
     st.markdown("# 📈 StockSense AI")
+    st.markdown("<div style=\"color:#36d6c2;font-size:.66rem;font-weight:800;letter-spacing:.19em;margin-top:-.45rem;\">MARKET INTELLIGENCE</div>", unsafe_allow_html=True)
     st.markdown('<div class="eyebrow">INDIAN EQUITY INTELLIGENCE</div>', unsafe_allow_html=True)
     st.caption("NSE · DATA SCIENCE PLATFORM")
 
@@ -303,6 +353,7 @@ with st.sidebar:
             "Dashboard",
             "Stock Analysis",
             "ML Predictions",
+            "Model Evaluation",
             "Portfolio",
             "Risk Analytics",
             "Market Overview"
@@ -722,6 +773,155 @@ elif page == "ML Predictions":
             st.error(f"Prediction API returned an error: {detail}")
         except (KeyError, TypeError, ValueError) as error:
             st.error(f"Unexpected prediction response: {error}")
+
+
+# ==========================================
+# MODEL EVALUATION
+# ==========================================
+
+elif page == "Model Evaluation":
+
+    page_header(
+        "Model Evaluation",
+        "Compare the recorded holdout-test performance of classification and regression models",
+        "MODEL PERFORMANCE"
+    )
+
+    st.warning(
+        "These metrics are from the project's previously completed chronological holdout evaluation. "
+        "They are not recalculated from live predictions."
+    )
+
+    classification_results = pd.DataFrame([
+        {"Model": "Logistic Regression", "Accuracy": 51.25, "TN": 127, "FP": 14, "FN": 142, "TP": 37},
+        {"Model": "Random Forest", "Accuracy": 50.63, "TN": 112, "FP": 29, "FN": 129, "TP": 50},
+        {"Model": "Gradient Boosting", "Accuracy": 50.63, "TN": 112, "FP": 29, "FN": 129, "TP": 50},
+        {"Model": "XGBoost", "Accuracy": 48.44, "TN": 115, "FP": 26, "FN": 139, "TP": 40},
+        {"Model": "Tuned Random Forest", "Accuracy": 47.81, "TN": 106, "FP": 35, "FN": 132, "TP": 47},
+        {"Model": "Dummy Classifier", "Accuracy": 44.06, "TN": 141, "FP": 0, "FN": 179, "TP": 0},
+    ])
+
+    def classification_scores(row):
+        tp, tn = row["TP"], row["TN"]
+        fp, fn = row["FP"], row["FN"]
+        precision_up = tp / (tp + fp) if tp + fp else 0.0
+        recall_up = tp / (tp + fn) if tp + fn else 0.0
+        f1_up = (
+            2 * precision_up * recall_up / (precision_up + recall_up)
+            if precision_up + recall_up else 0.0
+        )
+        precision_down = tn / (tn + fn) if tn + fn else 0.0
+        recall_down = tn / (tn + fp) if tn + fp else 0.0
+        f1_down = (
+            2 * precision_down * recall_down / (precision_down + recall_down)
+            if precision_down + recall_down else 0.0
+        )
+        return pd.Series({
+            "Precision (Up)": precision_up * 100,
+            "Recall (Up)": recall_up * 100,
+            "F1 (Up)": f1_up * 100,
+            "Macro F1": (f1_up + f1_down) / 2 * 100,
+        })
+
+    classification_results = pd.concat(
+        [classification_results, classification_results.apply(classification_scores, axis=1)],
+        axis=1
+    )
+
+    st.subheader("Classification Performance")
+    best_classifier = classification_results.loc[classification_results["Accuracy"].idxmax()]
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Best Test Accuracy", f"{best_classifier['Accuracy']:.2f}%", best_classifier["Model"])
+    k2.metric("Best Up Recall", f"{classification_results['Recall (Up)'].max():.2f}%")
+    k3.metric("Test Observations", "320")
+
+    accuracy_fig = go.Figure(go.Bar(
+        x=classification_results["Model"],
+        y=classification_results["Accuracy"],
+        text=[f"{v:.2f}%" for v in classification_results["Accuracy"]],
+        textposition="outside",
+        marker_color="#3B82F6"
+    ))
+    accuracy_fig.update_layout(
+        yaxis_title="Accuracy (%)",
+        xaxis_title="Model",
+        yaxis_range=[0, 65],
+        height=380
+    )
+    render_chart(accuracy_fig)
+
+    st.subheader("Classification Metrics")
+    display_classification = classification_results[
+        ["Model", "Accuracy", "Precision (Up)", "Recall (Up)", "F1 (Up)", "Macro F1"]
+    ].copy()
+    st.dataframe(
+        display_classification.style.format({
+            "Accuracy": "{:.2f}%",
+            "Precision (Up)": "{:.2f}%",
+            "Recall (Up)": "{:.2f}%",
+            "F1 (Up)": "{:.2f}%",
+            "Macro F1": "{:.2f}%"
+        }),
+        hide_index=True,
+        use_container_width=True
+    )
+
+    st.caption(
+        "Up is the positive class. Precision, recall and F1 are calculated from each model's "
+        "recorded confusion matrix. Macro F1 averages the Up and Down class F1 scores."
+    )
+
+    st.divider()
+    st.subheader("Regression Performance")
+
+    regression_results = pd.DataFrame([
+        {"Model": "Random Forest", "MAE": 1.356, "RMSE": 1.878, "R²": -0.132},
+        {"Model": "Linear Regression", "MAE": 1.382, "RMSE": 1.910, "R²": -0.170},
+        {"Model": "Gradient Boosting", "MAE": 1.400, "RMSE": 1.919, "R²": -0.181},
+        {"Model": "XGBoost", "MAE": 1.393, "RMSE": 1.927, "R²": -0.191},
+        {"Model": "Dummy Regressor", "MAE": 1.303, "RMSE": 1.810, "R²": -0.051},
+    ])
+
+    r1, r2, r3 = st.columns(3)
+    best_mae = regression_results.loc[regression_results["MAE"].idxmin()]
+    best_rmse = regression_results.loc[regression_results["RMSE"].idxmin()]
+    best_r2 = regression_results.loc[regression_results["R²"].idxmax()]
+    r1.metric("Lowest MAE", f"{best_mae['MAE']:.3f}", best_mae["Model"])
+    r2.metric("Lowest RMSE", f"{best_rmse['RMSE']:.3f}", best_rmse["Model"])
+    r3.metric("Highest R²", f"{best_r2['R²']:.3f}", best_r2["Model"])
+
+    regression_fig = go.Figure()
+    regression_fig.add_trace(go.Bar(
+        x=regression_results["Model"],
+        y=regression_results["MAE"],
+        name="MAE"
+    ))
+    regression_fig.add_trace(go.Bar(
+        x=regression_results["Model"],
+        y=regression_results["RMSE"],
+        name="RMSE"
+    ))
+    regression_fig.update_layout(
+        barmode="group",
+        yaxis_title="Error (percentage points)",
+        xaxis_title="Model",
+        height=380
+    )
+    render_chart(regression_fig)
+
+    st.dataframe(regression_results, hide_index=True, use_container_width=True)
+
+    st.error(
+        "Important finding: the Dummy Regressor outperformed every trained regression model "
+        "on this test set, and all regression R² values were negative. Regression model "
+        "improvement is therefore still required."
+    )
+
+    st.info(
+        "The best classification accuracy was 51.25%, only modestly above the 44.06% "
+        "dummy-classifier result. These results indicate limited predictive performance; "
+        "they should not be treated as trading signals."
+    )
 
 # ==========================================
 # MARKET OVERVIEW
