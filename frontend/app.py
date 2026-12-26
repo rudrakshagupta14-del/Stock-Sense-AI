@@ -236,45 +236,51 @@ FEATURES_PATH = NOTEBOOK_DIR / "stocksense_features.csv"
 NIFTY_PATH = NOTEBOOK_DIR / "NIFTY 50.csv"
 
 @st.cache_data
-def load_data():
-
+def load_data(features_mtime, nifty_mtime):
+    """Load stock features and benchmark data with validated dates/numeric columns."""
     df = pd.read_csv(FEATURES_PATH)
     df.columns = df.columns.str.strip()
 
+    required_stock_columns = ["Date", "Symbol", "Close Price", "Daily Return"]
+    missing_stock_columns = [c for c in required_stock_columns if c not in df.columns]
+    if missing_stock_columns:
+        raise ValueError(f"Stock feature file is missing columns: {missing_stock_columns}")
+
     df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
-    df["Close Price"] = pd.to_numeric(
-        df["Close Price"], errors="coerce"
-    )
-    df["Daily Return"] = pd.to_numeric(
-        df["Daily Return"], errors="coerce"
-    )
+    for column in ["Close Price", "Daily Return"]:
+        df[column] = pd.to_numeric(df[column], errors="coerce")
 
     df = df.dropna(subset=["Date", "Symbol", "Close Price"])
     df = df.sort_values(["Symbol", "Date"])
+    df = df.drop_duplicates(subset=["Symbol", "Date"], keep="last")
 
     nifty = pd.read_csv(NIFTY_PATH)
     nifty.columns = nifty.columns.str.strip()
 
-    nifty["Date"] = pd.to_datetime(
-        nifty["Date"], format="%d-%b-%Y", errors="coerce"
-    )
+    required_nifty_columns = ["Date", "Close"]
+    missing_nifty_columns = [c for c in required_nifty_columns if c not in nifty.columns]
+    if missing_nifty_columns:
+        raise ValueError(f"NIFTY file is missing columns: {missing_nifty_columns}")
 
-    nifty["Close"] = pd.to_numeric(
-        nifty["Close"], errors="coerce"
-    )
+    # Supports ISO dates (YYYY-MM-DD) and older NSE dates (DD-Mon-YYYY).
+    nifty["Date"] = pd.to_datetime(nifty["Date"], errors="coerce", dayfirst=True)
+    nifty["Close"] = pd.to_numeric(nifty["Close"], errors="coerce")
 
     nifty = nifty.dropna(subset=["Date", "Close"])
     nifty = nifty.sort_values("Date")
+    nifty = nifty.drop_duplicates(subset=["Date"], keep="last").reset_index(drop=True)
+    nifty["NIFTY Daily Return"] = nifty["Close"].pct_change() * 100
 
-    nifty["NIFTY Daily Return"] = (
-        nifty["Close"].pct_change() * 100
-    )
+    if df.empty:
+        raise ValueError("Stock feature dataset has no valid rows after date/price cleaning.")
+    if nifty.empty or len(nifty) < 2:
+        raise ValueError("NIFTY dataset has insufficient valid rows to calculate daily returns.")
 
     return df, nifty
 
 
 try:
-    df, nifty = load_data()
+    df, nifty = load_data(FEATURES_PATH.stat().st_mtime, NIFTY_PATH.stat().st_mtime)
 except Exception as e:
     st.error(f"Unable to load project data: {e}")
     st.stop()
@@ -309,6 +315,13 @@ returns = df.pivot(
 
 returns = returns.dropna(subset=stocks)
 
+if returns.empty:
+    st.error(
+        "No complete dates are available across all selected stocks. "
+        "Check stocksense_features.csv for matching dates and missing Daily Return values."
+    )
+    st.stop()
+
 returns["Portfolio Return"] = returns[stocks].mean(axis=1)
 
 returns["Portfolio Cumulative"] = (
@@ -321,10 +334,18 @@ comparison = pd.merge(
     nifty[["Date", "NIFTY Daily Return"]],
     left_index=True,
     right_on="Date",
-    how="inner"
+    how="inner",
+    validate="one_to_one"
 )
 
-comparison = comparison.dropna().sort_values("Date")
+# The merge can leave the original portfolio date index alongside the Date column.
+# Reset it to avoid pandas treating Date as both an index level and a column.
+comparison = (
+    comparison
+    .dropna(subset=["Date", "Portfolio Return", "NIFTY Daily Return"])
+    .sort_values("Date")
+    .reset_index(drop=True)
+)
 
 comparison["Portfolio Cumulative"] = (
     (1 + comparison["Portfolio Return"] / 100).cumprod() - 1
@@ -567,7 +588,6 @@ elif page == "Stock Analysis":
     indicator_left, indicator_right = st.columns(2, gap="large")
 
     with indicator_left:
-        with indicator_left:
         # RSI
             st.subheader("Relative Strength Index (RSI)")
 
@@ -988,7 +1008,6 @@ elif page == "Market Overview":
     market_left, market_right = st.columns(2, gap="large")
 
     with market_left:
-        with market_left:
         # 3. STOCK PERFORMANCE RANKING
 
             st.subheader("Stock Performance Ranking")
@@ -1057,7 +1076,6 @@ elif page == "Market Overview":
     corr_left, corr_right = st.columns(2, gap="large")
 
     with corr_left:
-        with corr_left:
         # 5. CORRELATION HEATMAP
 
             st.subheader("Stock Return Correlation")
@@ -1246,37 +1264,42 @@ elif page == "Portfolio":
     # PORTFOLIO VS NIFTY
     st.subheader("Portfolio vs NIFTY 50")
 
-    comparison_fig = go.Figure()
+    if comparison.empty:
+        st.warning(
+            "No overlapping trading dates were found between the stock portfolio "
+            "and NIFTY 50 data. Check that both datasets cover the same period."
+        )
+    else:
+        comparison_fig = go.Figure()
 
-    comparison_fig.add_trace(go.Scatter(
-        x=comparison["Date"],
-        y=comparison["Portfolio Cumulative"],
-        name="StockSense Portfolio",
-        line=dict(color="#3B82F6", width=3)
-    ))
+        comparison_fig.add_trace(go.Scatter(
+            x=comparison["Date"],
+            y=comparison["Portfolio Cumulative"],
+            name="StockSense Portfolio",
+            line=dict(color="#3B82F6", width=3)
+        ))
 
-    comparison_fig.add_trace(go.Scatter(
-        x=comparison["Date"],
-        y=comparison["NIFTY Cumulative"],
-        name="NIFTY 50",
-        line=dict(color="#F59E0B", width=3)
-    ))
+        comparison_fig.add_trace(go.Scatter(
+            x=comparison["Date"],
+            y=comparison["NIFTY Cumulative"],
+            name="NIFTY 50",
+            line=dict(color="#F59E0B", width=3)
+        ))
 
-    comparison_fig.update_layout(
-        template="plotly_dark",
-        paper_bgcolor="#081326",
-        plot_bgcolor="#0B1930",
-        height=400,
-        xaxis_title="Date",
-        yaxis_title="Cumulative Return (%)"
-    )
+        comparison_fig.update_layout(
+            template="plotly_dark",
+            paper_bgcolor="#081326",
+            plot_bgcolor="#0B1930",
+            height=400,
+            xaxis_title="Date",
+            yaxis_title="Cumulative Return (%)"
+        )
 
-    render_chart(comparison_fig)
+        render_chart(comparison_fig)
 
     portfolio_left, portfolio_right = st.columns(2, gap="large")
 
     with portfolio_left:
-        with portfolio_left:
         # ASSET ALLOCATION
             st.subheader("Portfolio Allocation")
 
@@ -1416,6 +1439,13 @@ elif page == "Risk Analytics":
         subset=["Portfolio Return", "NIFTY Daily Return"]
     ).copy()
 
+    if len(risk_data) < 2:
+        st.warning(
+            "Risk analytics needs at least two matching daily observations "
+            "between your portfolio and NIFTY 50. Check the date overlap."
+        )
+        st.stop()
+
     portfolio_returns = risk_data["Portfolio Return"]
     nifty_returns = risk_data["NIFTY Daily Return"]
 
@@ -1513,7 +1543,6 @@ elif page == "Risk Analytics":
     risk_left, risk_right = st.columns(2, gap="large")
 
     with risk_left:
-        with risk_left:
         # 7. PORTFOLIO DRAWDOWN
             st.subheader("Historical Portfolio Drawdown")
             st.markdown('<div class="section-note">Peak-to-trough decline across the matched portfolio history.</div>', unsafe_allow_html=True)
