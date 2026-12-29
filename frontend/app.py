@@ -408,6 +408,12 @@ with st.sidebar:
     st.markdown('<div class="eyebrow">INDIAN EQUITY INTELLIGENCE</div>', unsafe_allow_html=True)
     st.caption("NSE · DATA SCIENCE PLATFORM")
 
+    if st.button("↻ Refresh dashboard data", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+
+    st.caption("Run the daily updater first, then refresh this dashboard.")
+
     st.divider()
 
     page = st.radio(

@@ -3,8 +3,10 @@ import os
 import pandas as pd
 import shutil
 import numpy as np
-from datetime import datetime
+from datetime import datetime, timedelta
 import zipfile
+import urllib.request
+import urllib.error
 # Project directories
 BASE_DIR = Path(__file__).resolve().parent
 DATASET_DIR = BASE_DIR / "Dataset"
@@ -395,90 +397,234 @@ def build_features():
 
     return df
 def save_features_safely(features_df):
+    output_path = NOTEBOOK_DIR / "stocksense_features.csv"
 
-    output_path = BASE_DIR / "Notebook" / "stocksense_features.csv"
-
-    # Validate required columns
     required_columns = [
-        "Symbol",
-        "Date",
-        "Daily Return",
-        "SMA_5",
-        "SMA_20",
-        "SMA_50",
-        "EMA_5",
-        "EMA_20",
-        "EMA_50",
-        "RSI_14",
-        "MACD",
-        "MACD_Signal",
-        "MACD_Histogram",
-        "Volatility_5",
-        "Volatility_20",
-        "BB_Width",
-        "Return_Lag_1",
-        "Return_Lag_2",
-        "Return_Lag_3",
-        "Return_Lag_4",
-        "Return_Lag_5",
-        "Volume_Change_%",
-        "Volume_SMA_20",
-        "Relative_Volume",
-        "NIFTY Daily Return",
-        "NIFTY_Return_Lag_1",
-        "NIFTY_Volatility_20",
-        "Excess_Return_vs_NIFTY",
+        "Symbol", "Date",
+        "Daily Return", "SMA_5", "SMA_20", "SMA_50",
+        "EMA_5", "EMA_20", "EMA_50", "RSI_14",
+        "MACD", "MACD_Signal", "MACD_Histogram",
+        "Volatility_5", "Volatility_20", "BB_Width",
+        "Return_Lag_1", "Return_Lag_2", "Return_Lag_3",
+        "Return_Lag_4", "Return_Lag_5",
+        "Volume_Change_%", "Volume_SMA_20", "Relative_Volume",
+        "NIFTY Daily Return", "NIFTY_Return_Lag_1",
+        "NIFTY_Volatility_20", "Excess_Return_vs_NIFTY",
         "Rolling_Beta_60"
     ]
 
     missing_columns = [
-        col for col in required_columns
-        if col not in features_df.columns
+        column for column in required_columns
+        if column not in features_df.columns
     ]
-
     if missing_columns:
-        raise ValueError(
-            f"Missing required columns: {missing_columns}"
-        )
+        raise ValueError(f"Missing required columns: {missing_columns}")
 
-    # Validate records
     if features_df.empty:
         raise ValueError("Feature dataset is empty.")
 
     if features_df.duplicated(["Symbol", "Date"]).any():
         raise ValueError("Duplicate stock-date records found.")
 
-# Create backup only if one does not already exist
-    if output_path.exists():
+    # Write the proposed dataset to a temporary CSV first.
+    temp_path = output_path.with_name("stocksense_features_temporary.csv")
 
-        backup_folder = BASE_DIR / "Notebook" / "backups"
-        backup_folder.mkdir(parents=True, exist_ok=True)
+    try:
+        features_df.to_csv(temp_path, index=False)
+        new_saved_df = pd.read_csv(temp_path)
 
-        backup_path = backup_folder / "stocksense_features_previous.csv"
+        if len(new_saved_df) != len(features_df):
+            raise ValueError("Feature dataset row-count validation failed.")
 
-    if not backup_path.exists():
-        shutil.copy2(output_path, backup_path)
-        print(f"Backup created: {backup_path}")
+        if new_saved_df.duplicated(["Symbol", "Date"]).any():
+            raise ValueError("Duplicate records found in temporary feature file.")
 
-    else:
-        print("Existing backup found — skipping new backup.")
-def parse_nse_bhavcopy():
+        # If the newly generated CSV is identical to the current CSV,
+        # do not create a backup and do not rewrite the main file.
+        if output_path.exists():
+            current_df = pd.read_csv(output_path)
 
+            if current_df.equals(new_saved_df):
+                temp_path.unlink()
+                print("Feature dataset unchanged — save and backup skipped.")
+                return
+
+            # Back up the current main file only if it differs from
+            # the most recent backup. This prevents duplicate backups.
+            backup_folder = NOTEBOOK_DIR / "backups"
+            backup_folder.mkdir(parents=True, exist_ok=True)
+
+            existing_backups = sorted(
+                backup_folder.glob("stocksense_features_backup_*.csv"),
+                key=lambda path: path.stat().st_mtime
+            )
+
+            create_backup = True
+
+            if existing_backups:
+                latest_backup_df = pd.read_csv(existing_backups[-1])
+
+                if current_df.equals(latest_backup_df):
+                    create_backup = False
+
+            if create_backup:
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                backup_path = backup_folder / (
+                    f"stocksense_features_backup_{timestamp}.csv"
+                )
+                shutil.copy2(output_path, backup_path)
+                print(f"Backup created: {backup_path}")
+            else:
+                print("Backup skipped — previous version is already backed up.")
+
+        # Replace the main dataset only after all validations pass.
+        os.replace(temp_path, output_path)
+
+    except Exception:
+        if temp_path.exists():
+            temp_path.unlink()
+        raise
+
+    print("\\nFeature dataset saved successfully!")
+    print(f"Location: {output_path}")
+    print(f"Shape: {features_df.shape}")
+
+
+def download_latest_nse_bhavcopy(max_lookback_days=10):
+    """Download the newest available NSE CM-UDiFF Bhavcopy ZIP.
+
+    Tries recent calendar dates because NSE reports are published only on
+    trading days and may appear with a delay. A file is retained only after
+    ZIP integrity, CSV schema, report date, and eight-stock coverage checks.
+    """
     download_folder = BASE_DIR / "raw_downloads"
+    download_folder.mkdir(parents=True, exist_ok=True)
 
-    zip_files = list(download_folder.glob("*.zip"))
+    required_columns = {
+        "TckrSymb", "SctySrs", "Sgmt", "TradDt", "ClsPric",
+        "OpnPric", "HghPric", "LwPric", "TtlTradgVol"
+    }
+    target_stocks = {
+        "HDFCBANK", "ICICIBANK", "INFY", "ITC",
+        "LT", "RELIANCE", "SBIN", "TCS"
+    }
 
-    if not zip_files:
-        raise FileNotFoundError(
-            "No NSE ZIP file found in raw_downloads."
+    today = datetime.now().date()
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
+        "Accept": "*/*",
+        "Referer": "https://www.nseindia.com/all-reports"
+    }
+
+    print("\\n--- AUTOMATIC NSE BHAVCOPY DOWNLOAD ---")
+
+    for offset in range(max_lookback_days + 1):
+        report_date = today - timedelta(days=offset)
+        date_text = report_date.strftime("%Y%m%d")
+        filename = f"BhavCopy_NSE_CM_0_0_0_{date_text}_F_0000.csv.zip"
+        url = f"https://nsearchives.nseindia.com/content/cm/{filename}"
+        destination = download_folder / filename
+        request = urllib.request.Request(url, headers=headers)
+
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                payload = response.read()
+
+            # Validate the downloaded bytes before saving them.
+            from io import BytesIO
+            with zipfile.ZipFile(BytesIO(payload), "r") as archive:
+                bad_member = archive.testzip()
+                if bad_member is not None:
+                    raise ValueError(f"Corrupt ZIP member: {bad_member}")
+
+                csv_files = [
+                    name for name in archive.namelist()
+                    if name.lower().endswith(".csv")
+                ]
+                if len(csv_files) != 1:
+                    raise ValueError(
+                        f"Expected one CSV in ZIP, found {len(csv_files)}"
+                    )
+                with archive.open(csv_files[0]) as csv_file:
+                    sample = pd.read_csv(csv_file)
+
+            sample.columns = sample.columns.str.strip()
+            missing = required_columns - set(sample.columns)
+            if missing:
+                raise ValueError(f"NSE schema missing columns: {sorted(missing)}")
+
+            sample = sample[
+                (sample["SctySrs"] == "EQ") &
+                (sample["Sgmt"] == "CM") &
+                (sample["TckrSymb"].isin(target_stocks))
+            ]
+            found = set(sample["TckrSymb"].dropna().unique())
+            if found != target_stocks:
+                raise ValueError(
+                    f"Report does not contain all eight stocks. Found: {sorted(found)}"
+                )
+
+            parsed_dates = pd.to_datetime(sample["TradDt"], errors="coerce").dropna().dt.date.unique()
+            if len(parsed_dates) != 1 or parsed_dates[0] != report_date:
+                raise ValueError(
+                    f"Report date mismatch. Expected {report_date}, got {parsed_dates}"
+                )
+
+            # Atomic save: incomplete downloads never become the active ZIP.
+            temp_path = destination.with_suffix(destination.suffix + ".part")
+            temp_path.write_bytes(payload)
+            temp_path.replace(destination)
+
+            print(f"Downloaded and validated: {filename}")
+            print(f"Report date: {report_date} | Size: {len(payload):,} bytes")
+            return destination
+
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+            print(f"{report_date}: report unavailable ({exc})")
+        except Exception as exc:
+            print(f"{report_date}: validation/download failed ({exc})")
+
+    raise FileNotFoundError(
+        f"No valid NSE Bhavcopy found in the last {max_lookback_days + 1} calendar days. "
+        "No historical CSV files were modified."
+    )
+
+
+
+def cleanup_old_nse_bhavcopies(keep_path):
+    """Keep the successfully processed Bhavcopy and remove older downloads."""
+    download_folder = BASE_DIR / "raw_downloads"
+    keep_path = Path(keep_path).resolve()
+
+    removed = 0
+    for old_path in download_folder.glob(
+        "BhavCopy_NSE_CM_0_0_0_*_F_0000.csv.zip"
+    ):
+        if old_path.resolve() == keep_path:
+            continue
+        old_path.unlink()
+        removed += 1
+
+    print(f"Old NSE Bhavcopy files removed: {removed}")
+    print(f"Retained NSE Bhavcopy: {keep_path.name}")
+
+
+
+def parse_nse_bhavcopy(zip_path=None):
+
+    if zip_path is None:
+        download_folder = BASE_DIR / "raw_downloads"
+        zip_files = sorted(
+            download_folder.glob("BhavCopy_NSE_CM_0_0_0_*_F_0000.csv.zip"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True
         )
-
-    if len(zip_files) > 1:
-        raise ValueError(
-            "Multiple ZIP files found. Keep only the test ZIP for now."
-        )
-
-    zip_path = zip_files[0]
+        if not zip_files:
+            raise FileNotFoundError(
+                "No NSE Bhavcopy ZIP supplied and no matching ZIP found in raw_downloads."
+            )
+        zip_path = zip_files[0]
 
     print("\n--- READING NSE BHAVCOPY ---")
     print(f"File: {zip_path.name}")
@@ -928,47 +1074,65 @@ def update_nifty_history(dry_run=True):
     print("Backup:", backup_path)
 
 if __name__ == "__main__":
+    print("\\n========== STOCKSENSE AI DAILY UPDATE ==========")
+
     check_existing_files()
     inspect_csv_formats()
 
-    # STEP 1: Update stock data
-    nse_df = parse_nse_bhavcopy()
-    update_stock_history(nse_df, dry_run=False)
+    # Download and validate the latest available NSE report automatically.
+    nse_zip_path = download_latest_nse_bhavcopy()
 
-    # STEP 2: Update NIFTY data
+    # Parse the exact ZIP returned by the downloader (ignore older ZIPs).
+    nse_df = parse_nse_bhavcopy(nse_zip_path)
+    update_stock_history(nse_df, dry_run=False)
     update_nifty_history(dry_run=False)
 
-    # STEP 3: Load updated historical data
-    load_and_normalize_data()
+    # Clean old source ZIPs only after stock and NIFTY updates succeed.
+    cleanup_old_nse_bhavcopies(nse_zip_path)
 
-    # STEP 4: Rebuild features
+    # Rebuild features from the updated historical datasets.
+    load_and_normalize_data()
     featured_df = build_features()
 
-    # STEP 5: Save updated feature dataset
+    # Validate the rebuilt feature dataset before saving.
+    print("\\n========== FEATURE VALIDATION ==========")
+    print("Dataset shape:", featured_df.shape)
+    print("Latest date:", featured_df["Date"].max())
+
+    latest_date = featured_df["Date"].max()
+    latest_date_rows = featured_df[featured_df["Date"] == latest_date]
+    print(f"Records for latest date ({latest_date.date()}):", len(latest_date_rows))
+
+    print(
+        "Unique stock-date records:",
+        featured_df[["Symbol", "Date"]].drop_duplicates().shape[0]
+    )
+    print(
+        "Duplicate stock-date records:",
+        featured_df.duplicated(["Symbol", "Date"]).sum()
+    )
+
+    nifty_columns = [
+        "NIFTY Daily Return",
+        "NIFTY_Return_Lag_1",
+        "NIFTY_Volatility_20",
+        "Excess_Return_vs_NIFTY",
+        "Rolling_Beta_60"
+    ]
+    print("\\nMissing values in NIFTY-related features:")
+    print(featured_df[nifty_columns].isna().sum())
+
+    # Save only after the validation output has been produced.
     save_features_safely(featured_df)
 
-print("\nPreview CSV saved successfully.")
-print("Unique stock-date records:",
-      featured_df[["Symbol", "Date"]].drop_duplicates().shape[0])
+    print("\\n--- EXISTING NIFTY DATA CHECK ---")
+    nifty_df = pd.read_csv(NIFTY_FILE)
+    nifty_df.columns = nifty_df.columns.str.strip()
+    nifty_df["Date"] = pd.to_datetime(nifty_df["Date"], errors="coerce")
 
-print("Duplicate stock-date records:",
-      featured_df.duplicated(["Symbol", "Date"]).sum())
-
-print("\n--- EXISTING NIFTY DATA CHECK ---")
-
-nifty_path = BASE_DIR / "Notebook" / "NIFTY 50.csv"
-
-nifty_df = pd.read_csv(nifty_path)
-nifty_df.columns = nifty_df.columns.str.strip()
-
-print("Shape:", nifty_df.shape)
-print("Columns:", nifty_df.columns.tolist())
-
-nifty_df["Date"] = pd.to_datetime(
-    nifty_df["Date"],
-    errors="coerce"
-)
-
-print("Latest date:", nifty_df["Date"].max())
-print("\nLast 5 records:")
-print(nifty_df.sort_values("Date").tail(5).to_string(index=False))
+    print("NIFTY shape:", nifty_df.shape)
+    print("Latest NIFTY date:", nifty_df["Date"].max())
+    print(
+        "Last 5 NIFTY records:\\n",
+        nifty_df.sort_values("Date").tail(5).to_string(index=False)
+    )
