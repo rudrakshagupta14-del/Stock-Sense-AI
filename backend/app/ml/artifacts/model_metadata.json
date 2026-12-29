@@ -1,5 +1,5 @@
 {
-  "model_version": "1.0",
+  "model_version": "1.1",
   "classifier": "RandomForestClassifier",
   "regressor": "RandomForestRegressor",
   "features": [
@@ -24,11 +24,16 @@
     "Return_Lag_5",
     "Volume_Change_%",
     "Volume_SMA_20",
-    "Relative_Volume"
+    "Relative_Volume",
+    "NIFTY Daily Return",
+    "NIFTY_Return_Lag_1",
+    "NIFTY_Volatility_20",
+    "Excess_Return_vs_NIFTY",
+    "Rolling_Beta_60"
   ],
-  "training_rows": 1568,
-  "training_start": "2026-02-24",
-  "training_end": "2026-12-10",
+  "training_rows": 9528,
+  "training_start": "2022-03-08",
+  "training_end": "2026-12-24",
   "direction_labels": {
     "0": "Down",
     "1": "Up"

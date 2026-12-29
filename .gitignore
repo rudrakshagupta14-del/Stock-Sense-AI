@@ -1,26 +1,33 @@
+
 # Python
 __pycache__/
 *.py[cod]
-*.pyo
-
-# Virtual environments
-venv/
 .venv/
-env/
-
-# Jupyter
-.ipynb_checkpoints/
-
-# Environment variables and secrets
+venv/
 .env
-.env.*
+
+# Datasets
+Dataset/*.csv
+Notebook/*.csv
+raw_downloads/
+*.zip
+
+# Model artifacts
+*.pkl
+*.joblib
+
+# Generated files
+*.log
+*.tmp
+prediction_history.csv
+
+# Notebook checkpoints
+.ipynb_checkpoints/
 
 # IDE
 .vscode/
+.idea/
 
 # OS
 .DS_Store
 Thumbs.db
-
-# Logs
-*.log
