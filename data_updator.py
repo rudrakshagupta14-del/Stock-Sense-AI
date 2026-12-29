@@ -1,7 +1,10 @@
 from pathlib import Path
+import os
 import pandas as pd
 import shutil
+import numpy as np
 from datetime import datetime
+import zipfile
 # Project directories
 BASE_DIR = Path(__file__).resolve().parent
 DATASET_DIR = BASE_DIR / "Dataset"
@@ -445,32 +448,504 @@ def save_features_safely(features_df):
     if features_df.duplicated(["Symbol", "Date"]).any():
         raise ValueError("Duplicate stock-date records found.")
 
-    # Create backup
+# Create backup only if one does not already exist
     if output_path.exists():
 
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_folder = BASE_DIR / "Notebook" / "backups"
+        backup_folder.mkdir(parents=True, exist_ok=True)
 
-        backup_path = output_path.with_name(
-            f"stocksense_features_backup_{timestamp}.csv"
-        )
+        backup_path = backup_folder / "stocksense_features_previous.csv"
 
+    if not backup_path.exists():
         shutil.copy2(output_path, backup_path)
-
         print(f"Backup created: {backup_path}")
 
-    # Save new dataset
-    features_df.to_csv(output_path, index=False)
+    else:
+        print("Existing backup found — skipping new backup.")
+def parse_nse_bhavcopy():
 
-    print("\nFeature dataset saved successfully!")
-    print(f"Location: {output_path}")
-    print(f"Shape: {features_df.shape}")
+    download_folder = BASE_DIR / "raw_downloads"
+
+    zip_files = list(download_folder.glob("*.zip"))
+
+    if not zip_files:
+        raise FileNotFoundError(
+            "No NSE ZIP file found in raw_downloads."
+        )
+
+    if len(zip_files) > 1:
+        raise ValueError(
+            "Multiple ZIP files found. Keep only the test ZIP for now."
+        )
+
+    zip_path = zip_files[0]
+
+    print("\n--- READING NSE BHAVCOPY ---")
+    print(f"File: {zip_path.name}")
+
+    # Read CSV directly from ZIP
+    with zipfile.ZipFile(zip_path, "r") as archive:
+
+        csv_files = [
+            name for name in archive.namelist()
+            if name.lower().endswith(".csv")
+        ]
+
+        if len(csv_files) != 1:
+            raise ValueError(
+                f"Expected one CSV inside ZIP, found {len(csv_files)}"
+            )
+
+        with archive.open(csv_files[0]) as file:
+            df = pd.read_csv(file)
+
+    print("Original NSE rows:", len(df))
+
+    # Select our eight stocks and EQ series
+    target_stocks = [
+        "HDFCBANK",
+        "ICICIBANK",
+        "INFY",
+        "ITC",
+        "LT",
+        "RELIANCE",
+        "SBIN",
+        "TCS"
+    ]
+
+    df = df[
+        (df["TckrSymb"].isin(target_stocks)) &
+        (df["SctySrs"] == "EQ") &
+        (df["Sgmt"] == "CM")
+    ].copy()
+
+    if df["TckrSymb"].nunique() != len(target_stocks):
+        raise ValueError(
+            "Not all eight target stocks were found."
+        )
+
+    # Convert NSE columns to our existing column names
+    df = df.rename(columns={
+        "TckrSymb": "Symbol",
+        "SctySrs": "Series",
+        "TradDt": "Date",
+        "PrvsClsgPric": "Prev Close",
+        "OpnPric": "Open Price",
+        "HghPric": "High Price",
+        "LwPric": "Low Price",
+        "LastPric": "Last Price",
+        "ClsPric": "Close Price",
+        "TtlTradgVol": "Total Traded Quantity",
+        "TtlTrfVal": "Turnover ₹",
+        "TtlNbOfTxsExctd": "No. of Trades"
+    })
+
+    # Convert date
+    df["Date"] = pd.to_datetime(
+        df["Date"],
+        errors="coerce"
+    )
+
+    # Fields not supplied by this report
+    df["Average Price"] = (
+        df["Turnover ₹"] /
+        df["Total Traded Quantity"].replace(0, np.nan)
+    )
+
+    df["Deliverable Qty"] = np.nan
+    df["% Dly Qt to Traded Qty"] = np.nan
+
+    # Keep the same raw-data column structure
+    required_columns = [
+        "Symbol",
+        "Series",
+        "Date",
+        "Prev Close",
+        "Open Price",
+        "High Price",
+        "Low Price",
+        "Last Price",
+        "Close Price",
+        "Average Price",
+        "Total Traded Quantity",
+        "Turnover ₹",
+        "No. of Trades",
+        "Deliverable Qty",
+        "% Dly Qt to Traded Qty"
+    ]
+
+    df = df[required_columns]
+
+    df = df.sort_values("Symbol").reset_index(drop=True)
+
+    # Basic validation
+    if df["Date"].nunique() != 1:
+        raise ValueError("Unexpected multiple dates in report.")
+
+    if df.duplicated(["Symbol", "Date"]).any():
+        raise ValueError("Duplicate stock-date records found.")
+
+    print("\n--- FILTERED NSE DATA ---")
+    print("Selected stocks:", df["Symbol"].nunique())
+    print("Filtered rows:", len(df))
+    print("Report date:", df["Date"].iloc[0].date())
+
+    print("\nSelected stock records:")
+    print(
+        df[[
+            "Symbol",
+            "Date",
+            "Open Price",
+            "High Price",
+            "Low Price",
+            "Close Price",
+            "Total Traded Quantity"
+        ]].to_string(index=False)
+    )
+
+    return df
+
+
+def update_stock_history(nse_df, dry_run=True):
+
+    stock_files = {
+        "HDFCBANK": BASE_DIR / "Dataset" / "HDFC.csv",
+        "ICICIBANK": BASE_DIR / "Dataset" / "ICICI.csv",
+        "INFY": BASE_DIR / "Dataset" / "Infosys.csv",
+        "ITC": BASE_DIR / "Dataset" / "ITC.csv",
+        "LT": BASE_DIR / "Dataset" / "LT.csv",
+        "RELIANCE": BASE_DIR / "Dataset" / "RELIANCE.csv",
+        "SBIN": BASE_DIR / "Dataset" / "SBI.csv",
+        "TCS": BASE_DIR / "Dataset" / "TCS.csv"
+    }
+
+    report_date = pd.to_datetime(nse_df["Date"].iloc[0])
+
+    update_plan = []
+
+    print("\n--- STOCK HISTORY UPDATE ---")
+    print("Dry run:", dry_run)
+
+    # 1. Validate all eight files and prepare updates.
+    for symbol, file_path in stock_files.items():
+
+        if not file_path.exists():
+            raise FileNotFoundError(f"Missing file: {file_path}")
+
+        old_df = pd.read_csv(file_path)
+        old_df.columns = old_df.columns.str.strip()
+
+        if "Date" not in old_df.columns:
+            raise ValueError(f"Date column missing in {file_path.name}")
+
+        old_df["Date"] = pd.to_datetime(
+            old_df["Date"],
+            format="%d-%b-%Y",
+            errors="coerce"
+        )
+
+        if old_df["Date"].isna().any():
+            raise ValueError(f"Invalid dates in {file_path.name}")
+
+        if old_df["Date"].duplicated().any():
+            raise ValueError(f"Duplicate dates in {file_path.name}")
+
+        new_row = nse_df[nse_df["Symbol"] == symbol].copy()
+
+        if len(new_row) != 1:
+            raise ValueError(f"Expected one record for {symbol}")
+
+        if report_date in old_df["Date"].values:
+            print(f"{symbol}: Already exists — skipped")
+            continue
+
+        # Match the existing CSV's column structure.
+        missing_columns = set(old_df.columns) - set(new_row.columns)
+        extra_columns = set(new_row.columns) - set(old_df.columns)
+
+        if missing_columns or extra_columns:
+            raise ValueError(
+                f"Column mismatch for {symbol}. "
+                f"Missing: {missing_columns}, Extra: {extra_columns}"
+            )
+
+        new_row = new_row[old_df.columns]
+
+        combined_df = pd.concat(
+            [old_df, new_row],
+            ignore_index=True
+        )
+
+        combined_df["Date"] = pd.to_datetime(combined_df["Date"])
+
+        combined_df = combined_df.sort_values(
+            "Date",
+            ascending=False
+        ).reset_index(drop=True)
+
+        if combined_df["Date"].duplicated().any():
+            raise ValueError(f"Duplicate dates after update: {symbol}")
+
+        # Preserve the original date format in CSV.
+        combined_df["Date"] = combined_df["Date"].dt.strftime("%d-%b-%Y")
+
+        update_plan.append({
+            "symbol": symbol,
+            "path": file_path,
+            "old_rows": len(old_df),
+            "new_rows": len(combined_df),
+            "data": combined_df
+        })
+
+        print(f"{symbol}: {len(old_df)} -> {len(combined_df)} rows")
+
+    print("\nRecords ready:", len(update_plan))
+
+    if dry_run:
+        print("DRY RUN COMPLETE — NO FILES MODIFIED.")
+        return
+
+    if not update_plan:
+        print("No new records to append.")
+        return
+
+    # 2. Create timestamped backups before writing anything.
+    backup_folder = BASE_DIR / "Dataset" / "backups"
+    backup_folder.mkdir(parents=True, exist_ok=True)
+
+    timestamp = pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
+
+    for item in update_plan:
+        backup_path = backup_folder / (
+            f"{item['path'].stem}_backup_{timestamp}.csv"
+        )
+        shutil.copy2(item["path"], backup_path)
+        print(f"Backup created: {backup_path.name}")
+
+    # 3. Write temporary files and validate them.
+    temp_files = []
+
+    try:
+        for item in update_plan:
+
+            temp_path = item["path"].with_name(
+                item["path"].stem + "_temporary.csv"
+            )
+
+            item["data"].to_csv(temp_path, index=False)
+
+            check_df = pd.read_csv(temp_path)
+
+            if len(check_df) != item["new_rows"]:
+                raise ValueError(
+                    f"Row validation failed for {item['symbol']}"
+                )
+
+            check_df["Date"] = pd.to_datetime(
+                check_df["Date"],
+                format="%d-%b-%Y",
+                errors="coerce"
+            )
+
+            if check_df["Date"].isna().any():
+                raise ValueError(
+                    f"Date validation failed for {item['symbol']}"
+                )
+
+            if check_df["Date"].duplicated().any():
+                raise ValueError(
+                    f"Duplicate dates in temporary file: {item['symbol']}"
+                )
+
+            temp_files.append((temp_path, item["path"]))
+
+        # 4. Replace original files only after all temporary files pass.
+        for temp_path, original_path in temp_files:
+            os.replace(temp_path, original_path)
+
+    except Exception:
+        for temp_path, _ in temp_files:
+            if temp_path.exists():
+                temp_path.unlink()
+        raise
+
+    print("\n--- UPDATE SUCCESSFUL ---")
+
+    for item in update_plan:
+        print(
+            f"{item['symbol']}: "
+            f"{item['old_rows']} -> {item['new_rows']} rows"
+        )
+
+    print("Backups stored in:", backup_folder)
+
+def update_nifty_history(dry_run=True):
+
+    nifty_path = BASE_DIR / "Notebook" / "NIFTY 50.csv"
+    download_folder = BASE_DIR / "raw_downloads"
+
+    downloaded_files = list(
+        download_folder.glob("NIFTY*.csv")
+    )
+
+    if len(downloaded_files) != 1:
+        raise ValueError(
+            f"Expected exactly one NIFTY CSV, found {len(downloaded_files)}"
+        )
+
+    downloaded_path = downloaded_files[0]
+
+    print("\n--- NIFTY HISTORY UPDATE ---")
+    print("Dry run:", dry_run)
+    print("Downloaded file:", downloaded_path.name)
+
+    # Load existing historical data.
+    old_df = pd.read_csv(nifty_path)
+    old_df.columns = old_df.columns.str.strip()
+
+    # Load newly downloaded data.
+    new_df = pd.read_csv(downloaded_path)
+    new_df.columns = new_df.columns.str.strip()
+
+    required_columns = [
+        "Index Name", "Date", "Open", "High", "Low", "Close"
+    ]
+
+    if old_df.columns.tolist() != required_columns:
+        raise ValueError("Existing NIFTY columns do not match expected schema.")
+
+    if new_df.columns.tolist() != required_columns:
+        raise ValueError("Downloaded NIFTY columns do not match expected schema.")
+
+    # Normalize dates.
+    old_df["Date"] = pd.to_datetime(
+        old_df["Date"], errors="coerce"
+    )
+
+    new_df["Date"] = pd.to_datetime(
+        new_df["Date"], format="%d %b %Y", errors="coerce"
+    )
+
+    if old_df["Date"].isna().any() or new_df["Date"].isna().any():
+        raise ValueError("Invalid dates found in NIFTY data.")
+
+    if not (old_df["Index Name"] == "NIFTY 50").all():
+        raise ValueError("Unexpected index name in existing data.")
+
+    if not (new_df["Index Name"] == "NIFTY 50").all():
+        raise ValueError("Downloaded file contains another index.")
+
+    # Validate numeric OHLC values.
+    for column in ["Open", "High", "Low", "Close"]:
+        old_df[column] = pd.to_numeric(old_df[column], errors="coerce")
+        new_df[column] = pd.to_numeric(new_df[column], errors="coerce")
+
+    if old_df[["Open", "High", "Low", "Close"]].isna().any().any():
+        raise ValueError("Invalid OHLC values in existing NIFTY data.")
+
+    if new_df[["Open", "High", "Low", "Close"]].isna().any().any():
+        raise ValueError("Invalid OHLC values in downloaded data.")
+
+    if old_df["Date"].duplicated().any():
+        raise ValueError("Duplicate dates in existing NIFTY data.")
+
+    if new_df["Date"].duplicated().any():
+        raise ValueError("Duplicate dates in downloaded NIFTY data.")
+
+    # Identify genuinely new dates.
+    existing_dates = set(old_df["Date"])
+
+    new_records = new_df[
+        ~new_df["Date"].isin(existing_dates)
+    ].copy()
+
+    print("Existing rows:", len(old_df))
+    print("Downloaded rows:", len(new_df))
+    print("New records:", len(new_records))
+
+    if new_records.empty:
+        print("No new NIFTY records to append.")
+        return
+
+    combined_df = pd.concat(
+        [old_df, new_records],
+        ignore_index=True
+    )
+
+    combined_df = combined_df.sort_values(
+        "Date"
+    ).reset_index(drop=True)
+
+    if combined_df["Date"].duplicated().any():
+        raise ValueError("Duplicate dates after combining NIFTY data.")
+
+    print("\nNew records identified:")
+    print(new_records.to_string(index=False))
+
+    print("\nExpected final rows:", len(combined_df))
+    print("Latest date:", combined_df["Date"].max().date())
+
+    if dry_run:
+        print("\nDRY RUN COMPLETE — NO FILES MODIFIED.")
+        return
+
+    # Backup existing NIFTY history.
+    backup_folder = BASE_DIR / "Notebook" / "backups"
+    backup_folder.mkdir(parents=True, exist_ok=True)
+
+    timestamp = pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
+
+    backup_path = backup_folder / (
+        f"NIFTY_50_backup_{timestamp}.csv"
+    )
+
+    shutil.copy2(nifty_path, backup_path)
+
+    # Write and validate temporary file.
+    temp_path = nifty_path.with_name("NIFTY_50_temporary.csv")
+
+    try:
+        combined_df.to_csv(temp_path, index=False)
+
+        check_df = pd.read_csv(temp_path)
+        check_df["Date"] = pd.to_datetime(check_df["Date"])
+
+        if len(check_df) != len(combined_df):
+            raise ValueError("NIFTY row-count validation failed.")
+
+        if check_df["Date"].duplicated().any():
+            raise ValueError("NIFTY duplicate validation failed.")
+
+        os.replace(temp_path, nifty_path)
+
+    except Exception:
+        if temp_path.exists():
+            temp_path.unlink()
+        raise
+
+    print("\nNIFTY HISTORY UPDATED SUCCESSFULLY!")
+    print("Final rows:", len(combined_df))
+    print("Backup:", backup_path)
+
 if __name__ == "__main__":
     check_existing_files()
     inspect_csv_formats()
+
+    # STEP 1: Update stock data
+    nse_df = parse_nse_bhavcopy()
+    update_stock_history(nse_df, dry_run=False)
+
+    # STEP 2: Update NIFTY data
+    update_nifty_history(dry_run=False)
+
+    # STEP 3: Load updated historical data
     load_and_normalize_data()
-    featured_df = build_features()  
+
+    # STEP 4: Rebuild features
+    featured_df = build_features()
+
+    # STEP 5: Save updated feature dataset
     save_features_safely(featured_df)
-featured_df.to_csv("features_preview.csv", index=False)
 
 print("\nPreview CSV saved successfully.")
 print("Unique stock-date records:",
@@ -478,3 +953,22 @@ print("Unique stock-date records:",
 
 print("Duplicate stock-date records:",
       featured_df.duplicated(["Symbol", "Date"]).sum())
+
+print("\n--- EXISTING NIFTY DATA CHECK ---")
+
+nifty_path = BASE_DIR / "Notebook" / "NIFTY 50.csv"
+
+nifty_df = pd.read_csv(nifty_path)
+nifty_df.columns = nifty_df.columns.str.strip()
+
+print("Shape:", nifty_df.shape)
+print("Columns:", nifty_df.columns.tolist())
+
+nifty_df["Date"] = pd.to_datetime(
+    nifty_df["Date"],
+    errors="coerce"
+)
+
+print("Latest date:", nifty_df["Date"].max())
+print("\nLast 5 records:")
+print(nifty_df.sort_values("Date").tail(5).to_string(index=False))
