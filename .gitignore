@@ -7,8 +7,7 @@ venv/
 .env
 
 # Datasets
-Dataset/*.csv
-Notebook/*.csv
+*.csv
 raw_downloads/
 *.zip
 
