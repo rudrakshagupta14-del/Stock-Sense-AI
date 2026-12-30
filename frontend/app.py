@@ -804,13 +804,131 @@ elif page == "ML Predictions":
         key="ml_investment_amount"
     )
 
+
+    st.divider()
+    st.subheader("Batch Prediction")
+    st.caption(
+        "Generate and record predictions for all available stocks in one click. "
+        "Each stock uses its own latest complete feature row."
+    )
+
+    if st.button("Predict All Stocks", type="primary", key="predict_all_stocks"):
+        batch_results = []
+        progress = st.progress(0.0, text="Preparing stock predictions...")
+
+        for index, symbol in enumerate(stocks, start=1):
+            symbol_data = df[df["Symbol"] == symbol].sort_values("Date").copy()
+            for feature in ML_FEATURES:
+                symbol_data[feature] = pd.to_numeric(symbol_data[feature], errors="coerce")
+
+            symbol_valid = symbol_data.dropna(subset=ML_FEATURES)
+            if symbol_valid.empty:
+                batch_results.append({
+                    "Symbol": symbol,
+                    "Latest Date": None,
+                    "Direction": "Unavailable",
+                    "Predicted Return (%)": None,
+                    "Up Probability (%)": None,
+                    "Down Probability (%)": None,
+                    "History": "Not saved",
+                    "Result": "No complete feature row",
+                })
+                progress.progress(index / len(stocks), text=f"Processed {symbol}")
+                continue
+
+            row = symbol_valid.iloc[-1]
+            try:
+                payload = {
+                    "features": {feature: float(row[feature]) for feature in ML_FEATURES},
+                    "symbol": symbol,
+                    "prediction_date": pd.to_datetime(row["Date"]).strftime("%Y-%m-%d"),
+                    "previous_close": float(row["Close Price"]),
+                }
+                batch_response = requests.post(
+                    f"{API_URL}/predict",
+                    json=payload,
+                    timeout=30,
+                )
+                batch_response.raise_for_status()
+                batch_prediction = batch_response.json()
+
+                batch_direction = batch_prediction["predicted_direction"]
+                batch_return = float(batch_prediction["predicted_return"])
+                batch_probabilities = batch_prediction.get("direction_probabilities", {})
+                return_direction = (
+                    "Up" if batch_return > 0 else
+                    "Down" if batch_return < 0 else "Flat"
+                )
+                disagreement = return_direction != batch_direction
+
+                batch_results.append({
+                    "Symbol": symbol,
+                    "Latest Date": pd.to_datetime(row["Date"]).strftime("%d %b %Y"),
+                    "Direction": batch_direction,
+                    "Predicted Return (%)": round(batch_return, 4),
+                    "Up Probability (%)": round(float(batch_probabilities.get("Up", 0.0)) * 100, 1),
+                    "Down Probability (%)": round(float(batch_probabilities.get("Down", 0.0)) * 100, 1),
+                    "History": batch_prediction.get("prediction_log_status", "Unknown"),
+                    "Result": "Model disagreement" if disagreement else "Consistent",
+                })
+            except requests.exceptions.RequestException as error:
+                batch_results.append({
+                    "Symbol": symbol,
+                    "Latest Date": pd.to_datetime(row["Date"]).strftime("%d %b %Y"),
+                    "Direction": "Error",
+                    "Predicted Return (%)": None,
+                    "Up Probability (%)": None,
+                    "Down Probability (%)": None,
+                    "History": "Not saved",
+                    "Result": str(error)[:120],
+                })
+            except (KeyError, TypeError, ValueError) as error:
+                batch_results.append({
+                    "Symbol": symbol,
+                    "Latest Date": pd.to_datetime(row["Date"]).strftime("%d %b %Y"),
+                    "Direction": "Error",
+                    "Predicted Return (%)": None,
+                    "Up Probability (%)": None,
+                    "Down Probability (%)": None,
+                    "History": "Not saved",
+                    "Result": f"Invalid API response: {error}",
+                })
+
+            progress.progress(index / len(stocks), text=f"Processed {symbol}")
+
+        progress.empty()
+        batch_df = pd.DataFrame(batch_results)
+        st.session_state["stock_sense_batch_predictions"] = batch_df
+
+    if "stock_sense_batch_predictions" in st.session_state:
+        st.markdown("**Latest batch prediction results**")
+        st.dataframe(
+            st.session_state["stock_sense_batch_predictions"],
+            use_container_width=True,
+            hide_index=True,
+        )
+        successful_count = int(
+            (st.session_state["stock_sense_batch_predictions"]["Direction"].isin(["Up", "Down"])).sum()
+        )
+        st.caption(
+            f"Successful predictions: {successful_count}/{len(st.session_state['stock_sense_batch_predictions'])}. "
+            "Predictions are experimental estimates, not trading recommendations."
+        )
+
+    st.divider()
+
     if st.button("Generate Prediction", type="primary", key="generate_ml_prediction"):
         feature_payload = {feature: float(latest_ml[feature]) for feature in ML_FEATURES}
 
         try:
             response = requests.post(
                 f"{API_URL}/predict",
-                json={"features": feature_payload},
+                json={
+                    "features": feature_payload,
+                    "symbol": selected_stock,
+                    "prediction_date": latest_ml["Date"].strftime("%Y-%m-%d"),
+                    "previous_close": float(latest_ml["Close Price"]),
+                },
                 timeout=15
             )
             response.raise_for_status()
@@ -824,6 +942,21 @@ elif page == "ML Predictions":
             result1, result2 = st.columns(2)
             result1.metric("Predicted Direction", direction)
             result2.metric("Predicted Next-Day Return", f"{predicted_return:+.3f}%")
+
+            # The classifier and regressor are separate models and can disagree.
+            regression_direction = "Up" if predicted_return > 0 else "Down" if predicted_return < 0 else "Flat"
+            if regression_direction != direction:
+                st.warning(
+                    f"Model disagreement: the classifier predicts **{direction}**, "
+                    f"while the regression estimate implies **{regression_direction}** "
+                    f"({predicted_return:+.3f}%). Both raw model outputs are shown unchanged."
+                )
+
+            log_status = prediction.get("prediction_log_status", "metadata_not_provided")
+            if log_status == "saved":
+                st.success("This prospective prediction was saved to prediction history.")
+            elif log_status == "already_exists":
+                st.info("A prediction for this stock, date and model version is already recorded.")
 
             # Convert the predicted percentage return into an illustrative price/value estimate.
             latest_close = float(latest_ml["Close Price"])

@@ -1,4 +1,5 @@
 from math import isfinite
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,8 @@ app = FastAPI(
 # Load the saved models once when the API starts.
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = BASE_DIR / "ml" / "artifacts" / "stocksense_models.joblib"
+PREDICTION_HISTORY_PATH = BASE_DIR / "ml" / "artifacts" / "prediction_history.csv"
+MODEL_VERSION = str(models.get("model_version", "1.1")) if "models" in globals() else "1.1"
 
 try:
     models = joblib.load(MODEL_PATH)
@@ -36,6 +39,9 @@ class PredictionInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     features: dict[str, float]
+    symbol: str | None = None
+    prediction_date: str | None = None
+    previous_close: float | None = None
 
 
 @app.get("/health")
@@ -57,6 +63,71 @@ def model_info() -> dict[str, Any]:
         "features": FEATURES,
         "class_labels": CLASS_LABELS,
     }
+
+
+PREDICTION_HISTORY_COLUMNS = [
+    "Prediction_ID", "Prediction_Date", "Target_Date", "Symbol",
+    "Previous_Close", "Predicted_Return", "Predicted_Close",
+    "Predicted_Direction", "Up_Probability", "Down_Probability",
+    "Actual_Close", "Actual_Return", "Actual_Direction",
+    "Absolute_Error", "Direction_Correct", "Model_Version", "Status",
+]
+
+
+def log_prediction(
+    symbol: str,
+    prediction_date: str,
+    previous_close: float,
+    predicted_return: float,
+    predicted_direction: str,
+    direction_probabilities: dict[str, float],
+) -> bool:
+    """Save one prospective prediction per symbol/date/model version."""
+    parsed_date = pd.to_datetime(prediction_date, errors="coerce")
+    if pd.isna(parsed_date):
+        raise ValueError("prediction_date must be a valid date.")
+
+    if not isfinite(previous_close) or previous_close <= 0:
+        raise ValueError("previous_close must be a finite positive number.")
+
+    PREDICTION_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    prediction_id = f"{symbol.upper()}|{parsed_date.date().isoformat()}|{MODEL_VERSION}"
+
+    if PREDICTION_HISTORY_PATH.exists():
+        history = pd.read_csv(PREDICTION_HISTORY_PATH)
+        # Ensure older files gain any columns introduced by this logger.
+        for column in PREDICTION_HISTORY_COLUMNS:
+            if column not in history.columns:
+                history[column] = pd.NA
+        history = history[PREDICTION_HISTORY_COLUMNS]
+        if history["Prediction_ID"].astype(str).eq(prediction_id).any():
+            return False
+    else:
+        history = pd.DataFrame(columns=PREDICTION_HISTORY_COLUMNS)
+
+    predicted_close = previous_close * (1 + predicted_return / 100)
+    record = {
+        "Prediction_ID": prediction_id,
+        "Prediction_Date": parsed_date.date().isoformat(),
+        "Target_Date": pd.NA,
+        "Symbol": symbol.upper(),
+        "Previous_Close": previous_close,
+        "Predicted_Return": predicted_return,
+        "Predicted_Close": predicted_close,
+        "Predicted_Direction": predicted_direction,
+        "Up_Probability": direction_probabilities.get("Up"),
+        "Down_Probability": direction_probabilities.get("Down"),
+        "Actual_Close": pd.NA,
+        "Actual_Return": pd.NA,
+        "Actual_Direction": pd.NA,
+        "Absolute_Error": pd.NA,
+        "Direction_Correct": pd.NA,
+        "Model_Version": MODEL_VERSION,
+        "Status": "Pending",
+    }
+    history = pd.concat([history, pd.DataFrame([record])], ignore_index=True)
+    history.to_csv(PREDICTION_HISTORY_PATH, index=False)
+    return True
 
 
 @app.post("/predict")
@@ -98,10 +169,31 @@ def predict(data: PredictionInput) -> dict[str, Any]:
             for label, probability in zip(classifier.classes_, probabilities)
         }
 
+        predicted_direction = CLASS_LABELS[direction]
+        prediction_logged = False
+        if data.symbol and data.prediction_date and data.previous_close is not None:
+            try:
+                prediction_logged = log_prediction(
+                    symbol=data.symbol,
+                    prediction_date=data.prediction_date,
+                    previous_close=float(data.previous_close),
+                    predicted_return=predicted_return,
+                    predicted_direction=predicted_direction,
+                    direction_probabilities=direction_probabilities,
+                )
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+
         return {
-            "predicted_direction": CLASS_LABELS[direction],
+            "predicted_direction": predicted_direction,
             "predicted_return": predicted_return,
             "direction_probabilities": direction_probabilities,
+            "prediction_logged": prediction_logged,
+            "prediction_log_status": (
+                "saved" if prediction_logged else
+                "already_exists" if data.symbol and data.prediction_date and data.previous_close is not None
+                else "metadata_not_provided"
+            ),
             "note": (
                 "Experimental model estimates based on historical data; "
                 "not a reliable trading signal or investment advice."

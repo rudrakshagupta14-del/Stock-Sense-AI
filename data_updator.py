@@ -1073,6 +1073,182 @@ def update_nifty_history(dry_run=True):
     print("Final rows:", len(combined_df))
     print("Backup:", backup_path)
 
+
+def reconcile_prediction_history():
+    """
+    Match pending prospective predictions to the next NIFTY trading session
+    once that exact session's stock closing price is present in the local data.
+    """
+    history_path = (
+        BASE_DIR / "backend" / "app" / "ml" / "artifacts"
+        / "prediction_history.csv"
+    )
+
+    if not history_path.exists():
+        print("\nPrediction history not found — reconciliation skipped.")
+        return
+
+    history = pd.read_csv(history_path)
+
+    # CSV columns containing text/booleans may be inferred as float when
+    # their existing values are blank. Set their intended dtype before updates.
+    for column in ["Target_Date", "Actual_Direction", "Direction_Correct", "Status"]:
+        if column in history.columns:
+            history[column] = history[column].astype("object")
+
+    required_history_columns = [
+        "Prediction_Date", "Target_Date", "Symbol", "Previous_Close",
+        "Predicted_Return", "Predicted_Direction", "Actual_Close",
+        "Actual_Return", "Actual_Direction", "Absolute_Error",
+        "Direction_Correct", "Status"
+    ]
+    missing_columns = [
+        column for column in required_history_columns
+        if column not in history.columns
+    ]
+    if missing_columns:
+        raise ValueError(
+            "Prediction history is missing required columns: "
+            f"{missing_columns}"
+        )
+
+    pending_mask = history["Status"].astype(str).str.lower().eq("pending")
+    pending_indices = history.index[pending_mask].tolist()
+
+    if not pending_indices:
+        print("\nNo pending predictions to reconcile.")
+        return
+
+    # NIFTY dates define actual market trading sessions.
+    nifty = pd.read_csv(NIFTY_FILE)
+    nifty["Date"] = pd.to_datetime(nifty["Date"], errors="coerce")
+    trading_dates = sorted(nifty["Date"].dropna().dt.normalize().unique())
+
+    completed = 0
+    still_pending = 0
+
+    for index in pending_indices:
+        row = history.loc[index]
+        prediction_date = pd.to_datetime(
+            row["Prediction_Date"], errors="coerce"
+        )
+        if pd.isna(prediction_date):
+            raise ValueError(
+                f"Invalid Prediction_Date at prediction history row {index}."
+            )
+
+        prediction_day = prediction_date.normalize()
+        next_sessions = [
+            date for date in trading_dates if date > prediction_day
+        ]
+        if not next_sessions:
+            still_pending += 1
+            continue
+
+        target_date = pd.Timestamp(next_sessions[0]).normalize()
+        symbol = str(row["Symbol"]).strip().upper()
+
+        if symbol not in STOCK_FILES:
+            raise ValueError(
+                f"Unknown symbol '{symbol}' in prediction history row {index}."
+            )
+
+        stock = pd.read_csv(STOCK_FILES[symbol])
+        stock.columns = stock.columns.str.strip()
+        stock["Date"] = pd.to_datetime(
+            stock["Date"], format="%d-%b-%Y", errors="coerce"
+        )
+        stock["Close Price"] = pd.to_numeric(
+            stock["Close Price"].astype(str).str.replace(",", "", regex=False),
+            errors="coerce"
+        )
+
+        target_rows = stock[
+            stock["Date"].dt.normalize().eq(target_date)
+        ]
+        if target_rows.empty:
+            still_pending += 1
+            continue
+        if len(target_rows) != 1:
+            raise ValueError(
+                f"Expected one {symbol} record for {target_date.date()}, "
+                f"found {len(target_rows)}."
+            )
+
+        previous_close = pd.to_numeric(
+            pd.Series([row["Previous_Close"]]), errors="coerce"
+        ).iloc[0]
+        predicted_return = pd.to_numeric(
+            pd.Series([row["Predicted_Return"]]), errors="coerce"
+        ).iloc[0]
+        actual_close = float(target_rows["Close Price"].iloc[0])
+
+        if (
+            pd.isna(previous_close) or previous_close <= 0
+            or pd.isna(predicted_return)
+            or pd.isna(actual_close) or actual_close <= 0
+        ):
+            raise ValueError(
+                f"Invalid price/return values for {symbol} "
+                f"on {target_date.date()}."
+            )
+
+        actual_return = (
+            (actual_close - float(previous_close))
+            / float(previous_close)
+        ) * 100
+        actual_direction = "Up" if actual_return > 0 else "Down"
+        predicted_direction = str(row["Predicted_Direction"]).strip()
+
+        history.at[index, "Target_Date"] = target_date.date().isoformat()
+        history.at[index, "Actual_Close"] = actual_close
+        history.at[index, "Actual_Return"] = actual_return
+        history.at[index, "Actual_Direction"] = actual_direction
+        history.at[index, "Absolute_Error"] = abs(
+            actual_return - float(predicted_return)
+        )
+        history.at[index, "Direction_Correct"] = (
+            predicted_direction.casefold() == actual_direction.casefold()
+        )
+        history.at[index, "Status"] = "Completed"
+        completed += 1
+
+    print("\n--- PREDICTION HISTORY RECONCILIATION ---")
+    print("Pending predictions checked:", len(pending_indices))
+    print("Newly completed:", completed)
+    print("Still pending:", still_pending)
+
+    if completed == 0:
+        print("No prediction records changed.")
+        return
+
+    # Save atomically and retain a backup of the previous prediction history.
+    backup_folder = history_path.parent / "backups"
+    backup_folder.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_path = backup_folder / f"prediction_history_backup_{timestamp}.csv"
+    shutil.copy2(history_path, backup_path)
+
+    temp_path = history_path.with_name("prediction_history_temporary.csv")
+    try:
+        history.to_csv(temp_path, index=False)
+        check = pd.read_csv(temp_path)
+
+        if len(check) != len(history):
+            raise ValueError("Prediction history row-count validation failed.")
+        if check["Prediction_ID"].duplicated().any():
+            raise ValueError("Duplicate Prediction_ID values found.")
+
+        os.replace(temp_path, history_path)
+    except Exception:
+        if temp_path.exists():
+            temp_path.unlink()
+        raise
+
+    print("Prediction history updated:", history_path)
+    print("Backup created:", backup_path)
+
+
 if __name__ == "__main__":
     print("\\n========== STOCKSENSE AI DAILY UPDATE ==========")
 
@@ -1086,6 +1262,9 @@ if __name__ == "__main__":
     nse_df = parse_nse_bhavcopy(nse_zip_path)
     update_stock_history(nse_df, dry_run=False)
     update_nifty_history(dry_run=False)
+
+    # Match completed trading sessions to previously logged predictions.
+    reconcile_prediction_history()
 
     # Clean old source ZIPs only after stock and NIFTY updates succeed.
     cleanup_old_nse_bhavcopies(nse_zip_path)
