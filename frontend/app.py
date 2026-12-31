@@ -1247,6 +1247,112 @@ elif page == "Actual vs Predictions":
                     hide_index=True, use_container_width=True
                 )
 
+                # Per-stock performance: calculate each stock independently rather
+                # than combining all eight stocks into one headline metric.
+                st.subheader("Individual Stock Performance — All 8 Stocks")
+                stock_metrics_data = price_data.copy()
+                stock_metrics_data["Close_Error"] = (
+                    stock_metrics_data["Predicted_Close"] - stock_metrics_data["Actual_Close"]
+                )
+                stock_metrics_data["Absolute_Close_Error"] = stock_metrics_data["Close_Error"].abs()
+                stock_metrics_data["Squared_Close_Error"] = stock_metrics_data["Close_Error"] ** 2
+                stock_metrics_data["Absolute_Percentage_Error"] = (
+                    stock_metrics_data["Absolute_Close_Error"]
+                    / stock_metrics_data["Actual_Close"].abs().replace(0, np.nan) * 100
+                )
+                stock_metrics_data["Absolute_Return_Error"] = (
+                    pd.to_numeric(stock_metrics_data["Actual_Return"], errors="coerce")
+                    - pd.to_numeric(stock_metrics_data["Predicted_Return"], errors="coerce")
+                ).abs()
+
+                # Handle bool, 0/1 and common text representations safely.
+                direction_values = stock_metrics_data["Direction_Correct"].astype(str).str.strip().str.lower()
+                stock_metrics_data["Direction_Correct_Numeric"] = direction_values.map({
+                    "true": 1.0, "1": 1.0, "yes": 1.0,
+                    "false": 0.0, "0": 0.0, "no": 0.0
+                })
+
+                stock_performance = stock_metrics_data.groupby("Symbol").agg(
+                    Evaluations=("Prediction_ID", "count"),
+                    Price_MAE=("Absolute_Close_Error", "mean"),
+                    Price_MSE=("Squared_Close_Error", "mean"),
+                    Price_MAPE=("Absolute_Percentage_Error", "mean"),
+                    Return_MAE=("Absolute_Return_Error", "mean"),
+                    Directional_Accuracy=("Direction_Correct_Numeric", "mean")
+                ).reset_index()
+                stock_performance["Price_RMSE"] = np.sqrt(stock_performance["Price_MSE"])
+                stock_performance["Directional_Accuracy"] *= 100
+                stock_performance = stock_performance.drop(columns=["Price_MSE"]).sort_values("Price_MAE")
+
+                perf_left, perf_right = st.columns(2)
+                with perf_left:
+                    st.markdown("**Closing-price MAE by stock**")
+                    stock_mae_fig = go.Figure(go.Bar(
+                        x=stock_performance["Symbol"],
+                        y=stock_performance["Price_MAE"],
+                        marker_color="#F59E0B",
+                        customdata=stock_performance[["Evaluations", "Price_RMSE", "Price_MAPE"]].to_numpy(),
+                        hovertemplate=(
+                            "<b>%{x}</b><br>Price MAE: ₹%{y:,.2f}<br>"
+                            "Price RMSE: ₹%{customdata[1]:,.2f}<br>"
+                            "Price MAPE: %{customdata[2]:.3f}%<br>"
+                            "Evaluations: %{customdata[0]}<extra></extra>"
+                        )
+                    ))
+                    stock_mae_fig.update_layout(
+                        xaxis_title="Stock", yaxis_title="Price MAE (₹)",
+                        showlegend=False, xaxis=dict(type="category")
+                    )
+                    render_chart(stock_mae_fig, height=340)
+                with perf_right:
+                    st.markdown("**Directional accuracy by stock**")
+                    direction_plot = stock_performance.dropna(subset=["Directional_Accuracy"])
+                    if direction_plot.empty:
+                        st.info("Directional accuracy will appear when completed records contain direction results.")
+                    else:
+                        direction_fig = go.Figure(go.Bar(
+                            x=direction_plot["Symbol"],
+                            y=direction_plot["Directional_Accuracy"],
+                            marker_color="#36D6C2",
+                            customdata=direction_plot[["Evaluations"]].to_numpy(),
+                            hovertemplate=(
+                                "<b>%{x}</b><br>Directional accuracy: %{y:.1f}%<br>"
+                                "Evaluations: %{customdata[0]}<extra></extra>"
+                            )
+                        ))
+                        direction_fig.update_layout(
+                            xaxis_title="Stock", yaxis_title="Directional accuracy (%)",
+                            yaxis=dict(range=[0, 100]), showlegend=False,
+                            xaxis=dict(type="category")
+                        )
+                        render_chart(direction_fig, height=340)
+
+                st.caption(
+                    "Each stock is evaluated independently. Lower price MAE, RMSE and MAPE are better; "
+                    "higher directional accuracy is better. Results are preliminary when a stock has "
+                    "only a small number of completed evaluations."
+                )
+                st.dataframe(
+                    stock_performance[[
+                        "Symbol", "Evaluations", "Price_MAE", "Price_RMSE",
+                        "Price_MAPE", "Return_MAE", "Directional_Accuracy"
+                    ]].rename(columns={
+                        "Price_MAE": "Price MAE (₹)",
+                        "Price_RMSE": "Price RMSE (₹)",
+                        "Price_MAPE": "Price MAPE (%)",
+                        "Return_MAE": "Return MAE (pp)",
+                        "Directional_Accuracy": "Directional Accuracy (%)"
+                    }),
+                    hide_index=True, use_container_width=True,
+                    column_config={
+                        "Price MAE (₹)": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Price RMSE (₹)": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Price MAPE (%)": st.column_config.NumberColumn(format="%.3f%%"),
+                        "Return MAE (pp)": st.column_config.NumberColumn(format="%.4f"),
+                        "Directional Accuracy (%)": st.column_config.NumberColumn(format="%.1f%%")
+                    }
+                )
+
                 # Performance trend by target trading session. Each session aggregates
                 # the completed stock predictions available for that date.
                 st.subheader("Prediction Error Trend — Over Trading Sessions")
