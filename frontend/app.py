@@ -1157,21 +1157,79 @@ elif page == "Actual vs Predictions":
 
                 st.subheader("Historical Price Comparison — Selected Stock")
                 available_symbols = sorted(price_data["Symbol"].unique())
-                chart_symbol = st.selectbox("Select stock for price comparison", available_symbols, key="actual_prediction_stock")
-                chart_data = price_data[price_data["Symbol"].eq(chart_symbol)].sort_values("Target_Date")
+                chart_symbol = st.selectbox(
+                    "Select stock for price comparison",
+                    available_symbols,
+                    key="actual_prediction_stock"
+                )
+                chart_data = (
+                    price_data[price_data["Symbol"].eq(chart_symbol)]
+                    .sort_values("Target_Date")
+                    .copy()
+                )
+
+                # Use date-only categorical labels. A datetime axis with a
+                # single observation can otherwise expand into a misleading
+                # millisecond-scale range around midnight.
+                chart_data["Target_Date_Label"] = chart_data["Target_Date"].dt.strftime("%d %b %Y")
+                chart_data["Prediction_Date_Label"] = chart_data["Prediction_Date"].dt.strftime("%d %b %Y")
+                chart_data["Absolute_Price_Error"] = (
+                    chart_data["Predicted_Close"] - chart_data["Actual_Close"]
+                ).abs()
+                chart_customdata = chart_data[[
+                    "Prediction_Date_Label", "Predicted_Return", "Actual_Return",
+                    "Actual_Close", "Absolute_Price_Error"
+                ]].to_numpy()
+
                 price_fig = go.Figure()
                 price_fig.add_trace(go.Scatter(
-                    x=chart_data["Target_Date"], y=chart_data["Predicted_Close"],
-                    mode="lines+markers", name="Predicted Close",
-                    line=dict(color="#F59E0B", width=2)
+                    x=chart_data["Target_Date_Label"],
+                    y=chart_data["Predicted_Close"],
+                    customdata=chart_customdata,
+                    mode="lines+markers",
+                    name="Predicted Close",
+                    line=dict(color="#F59E0B", width=2.5),
+                    marker=dict(size=9),
+                    connectgaps=False,
+                    hovertemplate=(
+                        "<b>%{x}</b><br>Predicted close: ₹%{y:,.2f}<br>"
+                        "Prediction made: %{customdata[0]}<br>"
+                        "Predicted return: %{customdata[1]:+.4f}%<extra></extra>"
+                    )
                 ))
                 price_fig.add_trace(go.Scatter(
-                    x=chart_data["Target_Date"], y=chart_data["Actual_Close"],
-                    mode="lines+markers", name="Actual Close",
-                    line=dict(color="#36D6C2", width=2)
+                    x=chart_data["Target_Date_Label"],
+                    y=chart_data["Actual_Close"],
+                    customdata=chart_customdata,
+                    mode="lines+markers",
+                    name="Actual Close",
+                    line=dict(color="#36D6C2", width=2.5),
+                    marker=dict(size=9),
+                    connectgaps=False,
+                    hovertemplate=(
+                        "<b>%{x}</b><br>Actual close: ₹%{y:,.2f}<br>"
+                        "Prediction made: %{customdata[0]}<br>"
+                        "Actual return: %{customdata[2]:+.4f}%<br>"
+                        "Absolute price error: ₹%{customdata[4]:,.2f}<extra></extra>"
+                    )
                 ))
-                price_fig.update_layout(xaxis_title="Target Trading Date", yaxis_title="Closing Price (₹)")
-                render_chart(price_fig, height=380)
+                price_fig.update_layout(
+                    xaxis_title="Target Trading Date",
+                    yaxis_title="Closing Price (₹)",
+                    hovermode="x unified",
+                    xaxis=dict(
+                        type="category",
+                        categoryorder="array",
+                        categoryarray=chart_data["Target_Date_Label"].tolist(),
+                        tickangle=-25
+                    )
+                )
+                render_chart(price_fig, height=400)
+                st.caption(
+                    "Hover over either series to see the prediction date, daily return, "
+                    "actual closing price and absolute price error. Actual values are "
+                    "shown only after reconciliation."
+                )
 
                 price_data["Close_Error"] = price_data["Predicted_Close"] - price_data["Actual_Close"]
                 price_data["Absolute_Close_Error"] = price_data["Close_Error"].abs()
@@ -1187,6 +1245,66 @@ elif page == "Actual vs Predictions":
                 st.dataframe(
                     price_summary.style.format({"Price_MAE": "₹{:,.2f}", "Price_MAPE": "{:.3f}%"}),
                     hide_index=True, use_container_width=True
+                )
+
+                # Performance trend by target trading session. Each session aggregates
+                # the completed stock predictions available for that date.
+                st.subheader("Prediction Error Trend — Over Trading Sessions")
+                trend_data = price_data.copy()
+                trend_data["Target_Date_Only"] = trend_data["Target_Date"].dt.normalize()
+                trend_data["Absolute_Return_Error"] = (
+                    trend_data["Actual_Return"] - trend_data["Predicted_Return"]
+                ).abs()
+                trend_data["Squared_Price_Error"] = trend_data["Close_Error"] ** 2
+
+                trend_summary = trend_data.groupby("Target_Date_Only").agg(
+                    Evaluated_Predictions=("Prediction_ID", "count"),
+                    Price_MAE=("Absolute_Close_Error", "mean"),
+                    Price_Squared_Error_Mean=("Squared_Price_Error", "mean"),
+                    Return_MAE=("Absolute_Return_Error", "mean")
+                ).reset_index().sort_values("Target_Date_Only")
+                trend_summary["Price_RMSE"] = np.sqrt(trend_summary["Price_Squared_Error_Mean"])
+                trend_summary["Target_Date_Label"] = trend_summary["Target_Date_Only"].dt.strftime("%d %b %Y")
+
+                trend_fig = go.Figure()
+                trend_fig.add_trace(go.Scatter(
+                    x=trend_summary["Target_Date_Label"],
+                    y=trend_summary["Price_MAE"],
+                    mode="lines+markers",
+                    name="Closing-price MAE (₹)",
+                    line=dict(color="#F59E0B", width=2.5),
+                    marker=dict(size=8),
+                    customdata=trend_summary[["Evaluated_Predictions", "Price_RMSE", "Return_MAE"]].to_numpy(),
+                    hovertemplate=(
+                        "<b>%{x}</b><br>Price MAE: ₹%{y:,.2f}<br>"
+                        "Price RMSE: ₹%{customdata[1]:,.2f}<br>"
+                        "Return MAE: %{customdata[2]:.4f} pp<br>"
+                        "Evaluated predictions: %{customdata[0]}<extra></extra>"
+                    )
+                ))
+                trend_fig.update_layout(
+                    xaxis_title="Target Trading Date",
+                    yaxis_title="Closing-price MAE (₹)",
+                    hovermode="x unified",
+                    xaxis=dict(type="category", tickangle=-25),
+                    legend=dict(orientation="h", y=1.12)
+                )
+                render_chart(trend_fig, height=340)
+                st.caption(
+                    "Each point represents the average absolute closing-price error across all "
+                    "completed stock predictions for that trading session. Lower MAE is better. "
+                    "The trend becomes informative as more sessions are recorded; one session "
+                    "produces only one point. Hover for price RMSE, return MAE and sample size."
+                )
+                st.dataframe(
+                    trend_summary[["Target_Date_Label", "Evaluated_Predictions", "Price_MAE", "Price_RMSE", "Return_MAE"]]
+                    .rename(columns={"Target_Date_Label": "Target Date", "Evaluated_Predictions": "Evaluations"}),
+                    hide_index=True, use_container_width=True,
+                    column_config={
+                        "Price_MAE": st.column_config.NumberColumn("Price MAE (₹)", format="₹%.2f"),
+                        "Price_RMSE": st.column_config.NumberColumn("Price RMSE (₹)", format="₹%.2f"),
+                        "Return_MAE": st.column_config.NumberColumn("Return MAE (pp)", format="%.4f")
+                    }
                 )
         else:
             st.info("No predictions have been reconciled with actual market data yet. Your current pending predictions are shown below. The actual-vs-predicted comparison graph will appear automatically once at least one prediction has both predicted and actual closing prices. No actual values are fabricated for pending records.")
