@@ -930,9 +930,7 @@ def update_nifty_history(dry_run=True):
     nifty_path = BASE_DIR / "Notebook" / "NIFTY 50.csv"
     download_folder = BASE_DIR / "raw_downloads"
 
-    downloaded_files = list(
-        download_folder.glob("NIFTY*.csv")
-    )
+    downloaded_files = list(download_folder.glob("NIFTY*.csv"))
 
     if len(downloaded_files) != 1:
         raise ValueError(
@@ -945,35 +943,54 @@ def update_nifty_history(dry_run=True):
     print("Dry run:", dry_run)
     print("Downloaded file:", downloaded_path.name)
 
-    # Load existing historical data.
+    # Load existing historical data and normalize harmless header whitespace.
     old_df = pd.read_csv(nifty_path)
-    old_df.columns = old_df.columns.str.strip()
+    old_df.columns = old_df.columns.astype(str).str.strip()
 
-    # Load newly downloaded data.
+    # NSE's downloaded file uses DATE/OPEN/HIGH/LOW/CLOSE (with a trailing
+    # space after CLOSE in this particular export) and has no Index Name field.
     new_df = pd.read_csv(downloaded_path)
-    new_df.columns = new_df.columns.str.strip()
+    new_df.columns = new_df.columns.astype(str).str.strip()
+    new_df = new_df.rename(columns={
+        "DATE": "Date",
+        "OPEN": "Open",
+        "HIGH": "High",
+        "LOW": "Low",
+        "CLOSE": "Close",
+    })
+
+    if "Index Name" not in new_df.columns:
+        new_df.insert(0, "Index Name", "NIFTY 50")
 
     required_columns = [
         "Index Name", "Date", "Open", "High", "Low", "Close"
     ]
 
     if old_df.columns.tolist() != required_columns:
-        raise ValueError("Existing NIFTY columns do not match expected schema.")
+        raise ValueError(
+            "Existing NIFTY columns do not match expected schema. "
+            f"Found: {old_df.columns.tolist()}"
+        )
 
-    if new_df.columns.tolist() != required_columns:
-        raise ValueError("Downloaded NIFTY columns do not match expected schema.")
+    if set(new_df.columns) != set(required_columns):
+        raise ValueError(
+            "Downloaded NIFTY columns could not be normalized to expected schema. "
+            f"Found: {new_df.columns.tolist()}"
+        )
 
-    # Normalize dates.
-    old_df["Date"] = pd.to_datetime(
-        old_df["Date"], errors="coerce"
-    )
+    # Enforce the same column order as the existing project dataset.
+    new_df = new_df[required_columns]
 
-    new_df["Date"] = pd.to_datetime(
-        new_df["Date"], format="%d %b %Y", errors="coerce"
-    )
+    # The NSE export uses dates such as 30-Dec-26. Let pandas parse the
+    # two-digit year while rejecting invalid dates.
+    old_df["Date"] = pd.to_datetime(old_df["Date"], errors="coerce")
+    new_df["Date"] = pd.to_datetime(new_df["Date"], format="%d-%b-%y", errors="coerce")
 
     if old_df["Date"].isna().any() or new_df["Date"].isna().any():
         raise ValueError("Invalid dates found in NIFTY data.")
+
+    old_df["Index Name"] = old_df["Index Name"].astype(str).str.strip()
+    new_df["Index Name"] = new_df["Index Name"].astype(str).str.strip()
 
     if not (old_df["Index Name"] == "NIFTY 50").all():
         raise ValueError("Unexpected index name in existing data.")
@@ -990,7 +1007,7 @@ def update_nifty_history(dry_run=True):
         raise ValueError("Invalid OHLC values in existing NIFTY data.")
 
     if new_df[["Open", "High", "Low", "Close"]].isna().any().any():
-        raise ValueError("Invalid OHLC values in downloaded data.")
+        raise ValueError("Invalid OHLC values in downloaded NIFTY data.")
 
     if old_df["Date"].duplicated().any():
         raise ValueError("Duplicate dates in existing NIFTY data.")
@@ -998,11 +1015,10 @@ def update_nifty_history(dry_run=True):
     if new_df["Date"].duplicated().any():
         raise ValueError("Duplicate dates in downloaded NIFTY data.")
 
-    # Identify genuinely new dates.
-    existing_dates = set(old_df["Date"])
-
+    # Identify genuinely new dates; overlapping historical rows are skipped.
+    existing_dates = set(old_df["Date"].dt.normalize())
     new_records = new_df[
-        ~new_df["Date"].isin(existing_dates)
+        ~new_df["Date"].dt.normalize().isin(existing_dates)
     ].copy()
 
     print("Existing rows:", len(old_df))
@@ -1013,21 +1029,14 @@ def update_nifty_history(dry_run=True):
         print("No new NIFTY records to append.")
         return
 
-    combined_df = pd.concat(
-        [old_df, new_records],
-        ignore_index=True
-    )
-
-    combined_df = combined_df.sort_values(
-        "Date"
-    ).reset_index(drop=True)
+    combined_df = pd.concat([old_df, new_records], ignore_index=True)
+    combined_df = combined_df.sort_values("Date").reset_index(drop=True)
 
     if combined_df["Date"].duplicated().any():
         raise ValueError("Duplicate dates after combining NIFTY data.")
 
     print("\nNew records identified:")
     print(new_records.to_string(index=False))
-
     print("\nExpected final rows:", len(combined_df))
     print("Latest date:", combined_df["Date"].max().date())
 
@@ -1035,30 +1044,25 @@ def update_nifty_history(dry_run=True):
         print("\nDRY RUN COMPLETE — NO FILES MODIFIED.")
         return
 
-    # Backup existing NIFTY history.
+    # Back up existing NIFTY history before replacing it.
     backup_folder = BASE_DIR / "Notebook" / "backups"
     backup_folder.mkdir(parents=True, exist_ok=True)
-
     timestamp = pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
-
-    backup_path = backup_folder / (
-        f"NIFTY_50_backup_{timestamp}.csv"
-    )
-
+    backup_path = backup_folder / f"NIFTY_50_backup_{timestamp}.csv"
     shutil.copy2(nifty_path, backup_path)
 
-    # Write and validate temporary file.
+    # Write and validate a temporary file before atomic replacement.
     temp_path = nifty_path.with_name("NIFTY_50_temporary.csv")
 
     try:
-        combined_df.to_csv(temp_path, index=False)
-
+        combined_df.to_csv(temp_path, index=False, date_format="%Y-%m-%d")
         check_df = pd.read_csv(temp_path)
-        check_df["Date"] = pd.to_datetime(check_df["Date"])
+        check_df["Date"] = pd.to_datetime(check_df["Date"], errors="coerce")
 
         if len(check_df) != len(combined_df):
             raise ValueError("NIFTY row-count validation failed.")
-
+        if check_df["Date"].isna().any():
+            raise ValueError("NIFTY date validation failed after saving.")
         if check_df["Date"].duplicated().any():
             raise ValueError("NIFTY duplicate validation failed.")
 
@@ -1071,6 +1075,7 @@ def update_nifty_history(dry_run=True):
 
     print("\nNIFTY HISTORY UPDATED SUCCESSFULLY!")
     print("Final rows:", len(combined_df))
+    print("Latest date:", combined_df["Date"].max().date())
     print("Backup:", backup_path)
 
 

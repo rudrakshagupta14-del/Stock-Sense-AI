@@ -422,6 +422,7 @@ with st.sidebar:
             "Dashboard",
             "Stock Analysis",
             "ML Predictions",
+            "Actual vs Predictions",
             "Model Evaluation",
             "Portfolio",
             "Risk Analytics",
@@ -1000,6 +1001,216 @@ elif page == "ML Predictions":
             st.error(f"Prediction API returned an error: {detail}")
         except (KeyError, TypeError, ValueError) as error:
             st.error(f"Unexpected prediction response: {error}")
+
+
+# ==========================================
+# ACTUAL VS PREDICTIONS
+# ==========================================
+
+elif page == "Actual vs Predictions":
+
+    page_header(
+        "Actual vs Predictions",
+        "Track recorded model forecasts against subsequently observed market prices",
+        "PREDICTION TRACKER"
+    )
+
+    history_path = BASE_DIR / "backend" / "app" / "ml" / "artifacts" / "prediction_history.csv"
+
+    if not history_path.exists():
+        st.warning(f"Prediction history file was not found: {history_path}")
+        st.info("Generate predictions from the ML Predictions page first. The API must be configured to save prediction history at the path above.")
+    else:
+        try:
+            history = pd.read_csv(history_path)
+        except (OSError, pd.errors.ParserError, UnicodeDecodeError) as error:
+            st.error(f"Could not read prediction history: {error}")
+            st.stop()
+
+        required_history_columns = [
+            "Prediction_ID", "Prediction_Date", "Target_Date", "Symbol",
+            "Previous_Close", "Predicted_Return", "Predicted_Close",
+            "Predicted_Direction", "Actual_Close", "Actual_Return",
+            "Actual_Direction", "Absolute_Error", "Direction_Correct",
+            "Model_Version", "Status"
+        ]
+        missing_history_columns = [c for c in required_history_columns if c not in history.columns]
+        if missing_history_columns:
+            st.error(f"Prediction history is missing required columns: {missing_history_columns}")
+            st.stop()
+
+        history["Prediction_Date"] = pd.to_datetime(history["Prediction_Date"], errors="coerce")
+        history["Target_Date"] = pd.to_datetime(history["Target_Date"], errors="coerce")
+        numeric_history_columns = [
+            "Previous_Close", "Predicted_Return", "Predicted_Close",
+            "Actual_Close", "Actual_Return", "Absolute_Error"
+        ]
+        for column in numeric_history_columns:
+            history[column] = pd.to_numeric(history[column], errors="coerce")
+
+        history["Status"] = history["Status"].fillna("Unknown").astype(str).str.strip().str.title()
+        history["Symbol"] = history["Symbol"].fillna("Unknown").astype(str).str.strip()
+        completed = history[history["Status"].eq("Completed")].copy()
+        pending_count = int(history["Status"].eq("Pending").sum())
+        completed_count = len(completed)
+
+        total_col, pending_col, completed_col, accuracy_col = st.columns(4)
+        total_col.metric("Total Predictions", len(history))
+        pending_col.metric("Pending", pending_count)
+        completed_col.metric("Completed", completed_count)
+
+        if completed_count:
+            direction_values = completed["Direction_Correct"].astype(str).str.strip().str.lower()
+            correct_mask = direction_values.isin(["true", "1", "yes"])
+            direction_accuracy = correct_mask.mean() * 100
+            accuracy_col.metric("Directional Accuracy", f"{direction_accuracy:.2f}%")
+        else:
+            accuracy_col.metric("Directional Accuracy", "N/A")
+
+        st.divider()
+
+        # Always render a comparison chart. Pending records have no actual
+        # close yet, so their Actual Close bar remains absent rather than
+        # displaying a fabricated value.
+        st.subheader("Predicted vs Actual Closing Price — All Stocks")
+        chart_rows = history.dropna(subset=["Predicted_Close"]).copy()
+        if not chart_rows.empty:
+            chart_rows = (
+                chart_rows.sort_values("Prediction_Date")
+                .groupby("Symbol", as_index=False)
+                .tail(1)
+                .sort_values("Symbol")
+            )
+            comparison_fig = go.Figure()
+            comparison_fig.add_trace(go.Bar(
+                x=chart_rows["Symbol"],
+                y=chart_rows["Predicted_Close"],
+                name="Predicted Close",
+                marker_color="#F59E0B"
+            ))
+            comparison_fig.add_trace(go.Bar(
+                x=chart_rows["Symbol"],
+                y=chart_rows["Actual_Close"],
+                name="Actual Close",
+                marker_color="#36D6C2"
+            ))
+            comparison_fig.update_layout(
+                barmode="group",
+                xaxis_title="Stock",
+                yaxis_title="Closing Price (₹)",
+                legend=dict(orientation="h", y=1.12)
+            )
+            render_chart(comparison_fig, height=400)
+            if chart_rows["Actual_Close"].isna().all():
+                st.info(
+                    "Predicted closing prices are shown. Actual closing-price bars "
+                    "will appear automatically after the updater reconciles these predictions."
+                )
+        else:
+            st.info("No predicted closing prices are available to plot yet.")
+
+        if completed_count:
+            valid_returns = completed.dropna(subset=["Predicted_Return", "Actual_Return"]).copy()
+            if not valid_returns.empty:
+                return_errors = valid_returns["Actual_Return"] - valid_returns["Predicted_Return"]
+                mae_return = return_errors.abs().mean()
+                rmse_return = np.sqrt((return_errors ** 2).mean())
+                metric_left, metric_mid, metric_right = st.columns(3)
+                metric_left.metric("Return MAE", f"{mae_return:.4f} pp")
+                metric_mid.metric("Return RMSE", f"{rmse_return:.4f} pp")
+                metric_right.metric("Evaluated Return Records", len(valid_returns))
+                st.caption("Return MAE and RMSE are measured in percentage points (pp), comparing predicted and actual daily returns.")
+
+            st.subheader("Predicted vs Actual Closing Price")
+            price_data = completed.dropna(subset=["Predicted_Close", "Actual_Close"]).copy()
+            if price_data.empty:
+                st.info("Completed records do not yet contain both predicted and actual closing prices.")
+            else:
+                # Cross-stock comparison: latest completed prediction per stock.
+                st.subheader("Actual vs Predicted Closing Price — All Stocks")
+                latest_comparison = (
+                    price_data.sort_values("Target_Date")
+                    .groupby("Symbol", as_index=False)
+                    .tail(1)
+                    .sort_values("Symbol")
+                )
+                comparison_fig = go.Figure()
+                comparison_fig.add_trace(go.Bar(
+                    x=latest_comparison["Symbol"],
+                    y=latest_comparison["Predicted_Close"],
+                    name="Predicted Close",
+                    marker_color="#F59E0B"
+                ))
+                comparison_fig.add_trace(go.Bar(
+                    x=latest_comparison["Symbol"],
+                    y=latest_comparison["Actual_Close"],
+                    name="Actual Close",
+                    marker_color="#36D6C2"
+                ))
+                comparison_fig.update_layout(
+                    barmode="group",
+                    xaxis_title="Stock",
+                    yaxis_title="Closing Price (₹)",
+                    legend=dict(orientation="h", y=1.12)
+                )
+                render_chart(comparison_fig, height=400)
+
+                st.subheader("Historical Price Comparison — Selected Stock")
+                available_symbols = sorted(price_data["Symbol"].unique())
+                chart_symbol = st.selectbox("Select stock for price comparison", available_symbols, key="actual_prediction_stock")
+                chart_data = price_data[price_data["Symbol"].eq(chart_symbol)].sort_values("Target_Date")
+                price_fig = go.Figure()
+                price_fig.add_trace(go.Scatter(
+                    x=chart_data["Target_Date"], y=chart_data["Predicted_Close"],
+                    mode="lines+markers", name="Predicted Close",
+                    line=dict(color="#F59E0B", width=2)
+                ))
+                price_fig.add_trace(go.Scatter(
+                    x=chart_data["Target_Date"], y=chart_data["Actual_Close"],
+                    mode="lines+markers", name="Actual Close",
+                    line=dict(color="#36D6C2", width=2)
+                ))
+                price_fig.update_layout(xaxis_title="Target Trading Date", yaxis_title="Closing Price (₹)")
+                render_chart(price_fig, height=380)
+
+                price_data["Close_Error"] = price_data["Predicted_Close"] - price_data["Actual_Close"]
+                price_data["Absolute_Close_Error"] = price_data["Close_Error"].abs()
+                price_data["Absolute_Percentage_Error"] = (
+                    price_data["Absolute_Close_Error"] / price_data["Actual_Close"].abs().replace(0, np.nan) * 100
+                )
+                st.subheader("Closing Price Error Summary")
+                price_summary = price_data.groupby("Symbol").agg(
+                    Evaluations=("Prediction_ID", "count"),
+                    Price_MAE=("Absolute_Close_Error", "mean"),
+                    Price_MAPE=("Absolute_Percentage_Error", "mean")
+                ).reset_index()
+                st.dataframe(
+                    price_summary.style.format({"Price_MAE": "₹{:,.2f}", "Price_MAPE": "{:.3f}%"}),
+                    hide_index=True, use_container_width=True
+                )
+        else:
+            st.info("No predictions have been reconciled with actual market data yet. Your current pending predictions are shown below. The actual-vs-predicted comparison graph will appear automatically once at least one prediction has both predicted and actual closing prices. No actual values are fabricated for pending records.")
+
+        st.divider()
+        st.subheader("Prediction History")
+        status_filter = st.selectbox(
+            "Filter by status", ["All", "Pending", "Completed", "Unknown"],
+            key="prediction_history_status_filter"
+        )
+        display_history = history.copy()
+        if status_filter != "All":
+            display_history = display_history[display_history["Status"].eq(status_filter)]
+        display_columns = [
+            "Prediction_Date", "Target_Date", "Symbol", "Previous_Close",
+            "Predicted_Close", "Predicted_Return", "Predicted_Direction",
+            "Actual_Close", "Actual_Return", "Actual_Direction",
+            "Absolute_Error", "Direction_Correct", "Status"
+        ]
+        st.dataframe(
+            display_history[display_columns].sort_values(["Prediction_Date", "Symbol"], ascending=[False, True]),
+            hide_index=True, use_container_width=True
+        )
+        st.caption("MAPE is calculated only when actual closing prices are available and non-zero. Pending predictions are excluded from all accuracy and error metrics.")
 
 
 # ==========================================
