@@ -7,13 +7,19 @@ from datetime import datetime, timedelta
 import zipfile
 import urllib.request
 import urllib.error
+import time
+import re
+import sys
+from io import BytesIO
 # Project directories
 BASE_DIR = Path(__file__).resolve().parent
 DATASET_DIR = BASE_DIR / "Dataset"
 NOTEBOOK_DIR = BASE_DIR / "Notebook"
 
-# Stock files
-STOCK_FILES = {
+# Central stock universe.
+# Add or remove symbols here; all daily-update and feature-building functions
+# use this same mapping.
+EXISTING_STOCK_FILES = {
     "HDFCBANK": DATASET_DIR / "HDFC.csv",
     "ICICIBANK": DATASET_DIR / "ICICI.csv",
     "INFY": DATASET_DIR / "Infosys.csv",
@@ -23,6 +29,35 @@ STOCK_FILES = {
     "SBIN": DATASET_DIR / "SBI.csv",
     "TCS": DATASET_DIR / "TCS.csv",
 }
+
+NEW_STOCKS = [
+    "AXISBANK",
+    "KOTAKBANK",
+    "BAJFINANCE",
+    "HCLTECH",
+    "WIPRO",
+    "NTPC",
+    "POWERGRID",
+    "HINDUNILVR",
+    "BEL",
+    "MARUTI",
+    "M&M",
+    "BHARTIARTL",
+]
+
+STOCK_FILES = {
+    **EXISTING_STOCK_FILES,
+    **{symbol: DATASET_DIR / f"{symbol.replace('&', 'AND')}.csv"
+       for symbol in NEW_STOCKS},
+}
+
+RAW_STOCK_COLUMNS = [
+    "Symbol", "Series", "Date", "Prev Close", "Open Price", "High Price",
+    "Low Price", "Last Price", "Close Price", "Average Price",
+    "Total Traded Quantity", "Turnover ₹", "No. of Trades",
+    "Deliverable Qty", "% Dly Qt to Traded Qty"
+]
+
 
 NIFTY_FILE = NOTEBOOK_DIR / "NIFTY 50.csv"
 
@@ -490,12 +525,305 @@ def save_features_safely(features_df):
     print(f"Shape: {features_df.shape}")
 
 
+
+def _normalize_historical_bhavcopy(raw_df, target_symbols):
+    """Normalize legacy NSE and UDiFF bhavcopy columns to project CSV schema."""
+    df = raw_df.copy()
+    df.columns = df.columns.astype(str).str.strip()
+
+    # UDiFF format (introduced July 2024).
+    udiff_map = {
+        "TckrSymb": "Symbol",
+        "SctySrs": "Series",
+        "TradDt": "Date",
+        "PrvsClsgPric": "Prev Close",
+        "OpnPric": "Open Price",
+        "HghPric": "High Price",
+        "LwPric": "Low Price",
+        "LastPric": "Last Price",
+        "ClsPric": "Close Price",
+        "TtlTradgVol": "Total Traded Quantity",
+        "TtlTrfVal": "Turnover ₹",
+        "TtlNbOfTxsExctd": "No. of Trades",
+    }
+
+    # Legacy CM bhavcopy format (before July 2024).
+    legacy_map = {
+        "SYMBOL": "Symbol",
+        "SERIES": "Series",
+        "DATE1": "Date",
+        "PREV_CLOSE": "Prev Close",
+        "OPEN_PRICE": "Open Price",
+        "HIGH_PRICE": "High Price",
+        "LOW_PRICE": "Low Price",
+        "LAST_PRICE": "Last Price",
+        "CLOSE_PRICE": "Close Price",
+        "AVG_PRICE": "Average Price",
+        "TTL_TRD_QNTY": "Total Traded Quantity",
+        "TURNOVER_LACS": "Turnover ₹",
+        "NO_OF_TRADES": "No. of Trades",
+        "DELIV_QTY": "Deliverable Qty",
+        "DELIV_PER": "% Dly Qt to Traded Qty",
+    }
+
+    if "TckrSymb" in df.columns:
+        missing = set(udiff_map) - set(df.columns)
+        if missing:
+            raise ValueError(f"UDiFF file missing columns: {sorted(missing)}")
+        df = df.rename(columns=udiff_map)
+        df = df[
+            (df["Series"].astype(str).str.strip() == "EQ")
+            & (df.get("Sgmt", pd.Series("CM", index=df.index)).astype(str).str.strip() == "CM")
+        ].copy()
+    else:
+        # Legacy archives have historically appeared with uppercase headers.
+        df.columns = [str(c).strip().upper() for c in df.columns]
+        missing = set(legacy_map) - set(df.columns)
+        if missing:
+            raise ValueError(f"Legacy bhavcopy missing columns: {sorted(missing)}")
+        df = df.rename(columns=legacy_map)
+        df = df[df["Series"].astype(str).str.strip() == "EQ"].copy()
+        # Legacy turnover is expressed in lakh rupees; project stores rupees.
+        df["Turnover ₹"] = pd.to_numeric(
+            df["Turnover ₹"], errors="coerce"
+        ) * 100000
+
+    df["Symbol"] = df["Symbol"].astype(str).str.strip().str.upper()
+    df = df[df["Symbol"].isin(target_symbols)].copy()
+
+    if "Average Price" not in df.columns:
+        df["Average Price"] = (
+            pd.to_numeric(df.get("Turnover ₹"), errors="coerce")
+            / pd.to_numeric(
+                df.get("Total Traded Quantity"), errors="coerce"
+            ).replace(0, np.nan)
+        )
+
+    for column in RAW_STOCK_COLUMNS:
+        if column not in df.columns:
+            df[column] = np.nan
+
+    df = df[RAW_STOCK_COLUMNS]
+    date_sample = str(df["Date"].dropna().iloc[0]) if df["Date"].notna().any() else ""
+    if re.match(r"^\d{4}-\d{2}-\d{2}", date_sample):
+        df["Date"] = pd.to_datetime(df["Date"], errors="coerce", format="%Y-%m-%d")
+    else:
+        df["Date"] = pd.to_datetime(
+            df["Date"], errors="coerce", format="%d-%b-%Y"
+        )
+
+    numeric_columns = [
+        "Prev Close", "Open Price", "High Price", "Low Price", "Last Price",
+        "Close Price", "Average Price", "Total Traded Quantity", "Turnover ₹",
+        "No. of Trades", "Deliverable Qty", "% Dly Qt to Traded Qty"
+    ]
+    for column in numeric_columns:
+        df[column] = pd.to_numeric(
+            df[column].astype(str).str.replace(",", "", regex=False),
+            errors="coerce"
+        )
+
+    df = df.dropna(subset=["Symbol", "Date", "Close Price"])
+    df = df.sort_values(["Symbol", "Date"]).reset_index(drop=True)
+
+    if df.duplicated(["Symbol", "Date"]).any():
+        raise ValueError("Duplicate Symbol-Date records in historical bhavcopy.")
+
+    return df
+
+
+def download_historical_stock_data(symbols=None, years=5, request_delay=0.35):
+    """
+    Backfill historical daily NSE cash-market data for new stocks.
+
+    Downloads one market-wide bhavcopy per calendar date, filters the requested
+    symbols, supports legacy archives and UDiFF, and creates new CSVs only.
+    Existing CSVs are never overwritten by this function.
+    """
+    from datetime import date
+    from io import BytesIO
+
+    symbols = [str(x).strip().upper() for x in (symbols or NEW_STOCKS)]
+    unknown = sorted(set(symbols) - set(STOCK_FILES))
+    if unknown:
+        raise ValueError(f"Symbols are not configured in STOCK_FILES: {unknown}")
+
+    already_present = [symbol for symbol in symbols if STOCK_FILES[symbol].exists()]
+    if already_present:
+        raise FileExistsError(
+            "Historical backfill will not overwrite existing files. "
+            f"Already present: {already_present}. Remove them from the request "
+            "or archive them explicitly before retrying."
+        )
+
+    end_date = date.today() - timedelta(days=1)
+    start_date = end_date - timedelta(days=365 * years)
+    cutover = date(2024, 7, 8)
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
+        "Accept": "*/*",
+        "Referer": "https://www.nseindia.com/all-reports"
+    }
+
+    print("\\n--- NSE HISTORICAL BACKFILL ---")
+    print("Symbols:", symbols)
+    print(f"Requested period: {start_date} to {end_date}")
+    print("Source: NSE daily cash-market bhavcopy archives")
+
+    collected = {symbol: [] for symbol in symbols}
+    downloaded_days = 0
+    unavailable_days = 0
+    failed_dates = []
+
+    current = start_date
+    while current <= end_date:
+        if current >= cutover:
+            filename = (
+                f"BhavCopy_NSE_CM_0_0_0_{current.strftime('%Y%m%d')}_F_0000.csv.zip"
+            )
+            url = f"https://nsearchives.nseindia.com/content/cm/{filename}"
+        else:
+            month = current.strftime("%b").upper()
+            filename = f"cm{current.strftime('%d%b%Y').upper()}bhav.csv.zip"
+            url = (
+                "https://nsearchives.nseindia.com/content/historical/"
+                f"EQUITIES/{current.year}/{month}/{filename}"
+            )
+
+        # NSE archives are not published on Saturdays or Sundays.
+        if current.weekday() >= 5:
+            current += timedelta(days=1)
+            continue
+
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=25) as response:
+                payload = response.read()
+
+            with zipfile.ZipFile(BytesIO(payload), "r") as archive:
+                bad_member = archive.testzip()
+                if bad_member is not None:
+                    raise ValueError(f"Corrupt ZIP member: {bad_member}")
+                csv_files = [
+                    name for name in archive.namelist()
+                    if name.lower().endswith(".csv")
+                ]
+                if len(csv_files) != 1:
+                    raise ValueError(
+                        f"Expected one CSV in {filename}; found {len(csv_files)}"
+                    )
+                with archive.open(csv_files[0]) as csv_file:
+                    raw_df = pd.read_csv(csv_file)
+
+            day_df = _normalize_historical_bhavcopy(raw_df, set(symbols))
+            if not day_df.empty:
+                parsed_days = day_df["Date"].dt.date.unique()
+                if len(parsed_days) != 1 or parsed_days[0] != current:
+                    raise ValueError(
+                        f"Bhavcopy date mismatch for {current}: {parsed_days}"
+                    )
+                for symbol, group in day_df.groupby("Symbol"):
+                    collected[symbol].append(group)
+                downloaded_days += 1
+
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                unavailable_days += 1  # Usually a weekend or exchange holiday.
+            else:
+                failed_dates.append((current.isoformat(), str(exc)))
+                print(f"{current}: HTTP error {exc.code}")
+        except (urllib.error.URLError, TimeoutError, zipfile.BadZipFile) as exc:
+            failed_dates.append((current.isoformat(), str(exc)))
+            print(f"{current}: download error: {exc}")
+        except Exception as exc:
+            failed_dates.append((current.isoformat(), str(exc)))
+            print(f"{current}: validation error: {exc}")
+
+        current += timedelta(days=1)
+        time.sleep(request_delay)
+
+    # Validate the entire requested batch before writing any stock file.
+    prepared = {}
+    for symbol in symbols:
+        if not collected[symbol]:
+            raise ValueError(
+                f"No historical rows were downloaded for {symbol}; no files saved."
+            )
+
+        stock_df = pd.concat(collected[symbol], ignore_index=True)
+        stock_df = stock_df.sort_values("Date").reset_index(drop=True)
+
+        if stock_df.duplicated(["Symbol", "Date"]).any():
+            raise ValueError(f"Duplicate records found for {symbol}.")
+
+        if stock_df["Close Price"].isna().any():
+            raise ValueError(f"Missing closing prices found for {symbol}.")
+
+        # Match the established raw CSV date format.
+        stock_df["Date"] = stock_df["Date"].dt.strftime("%d-%b-%Y")
+        prepared[symbol] = stock_df[RAW_STOCK_COLUMNS]
+
+    # Write temporary files and validate them before creating final CSVs.
+    temp_paths = []
+    try:
+        for symbol, stock_df in prepared.items():
+            output_path = STOCK_FILES[symbol]
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = output_path.with_name(output_path.stem + "_backfill_temporary.csv")
+            stock_df.to_csv(temp_path, index=False)
+
+            check = pd.read_csv(temp_path)
+            check_dates = pd.to_datetime(
+                check["Date"], format="%d-%b-%Y", errors="coerce"
+            )
+            if check_dates.isna().any() or check.duplicated(["Symbol", "Date"]).any():
+                raise ValueError(f"Saved-file validation failed for {symbol}.")
+            if len(check) != len(stock_df):
+                raise ValueError(f"Row-count validation failed for {symbol}.")
+            temp_paths.append((temp_path, output_path))
+
+        for temp_path, output_path in temp_paths:
+            if output_path.exists():
+                raise FileExistsError(
+                    f"Refusing to overwrite file created during backfill: {output_path}"
+                )
+            os.replace(temp_path, output_path)
+
+    except Exception:
+        for temp_path, _ in temp_paths:
+            if temp_path.exists():
+                temp_path.unlink()
+        raise
+
+    print("\\n--- HISTORICAL BACKFILL SUMMARY ---")
+    print("Successful market dates:", downloaded_days)
+    print("Unavailable dates (typically holidays/weekends):", unavailable_days)
+    print("Dates with download/validation errors:", len(failed_dates))
+    for symbol, stock_df in prepared.items():
+        parsed = pd.to_datetime(stock_df["Date"], format="%d-%b-%Y")
+        print(
+            f"{symbol}: {len(stock_df):,} rows | "
+            f"{parsed.min().date()} to {parsed.max().date()}"
+        )
+
+    if failed_dates:
+        print("\\nWARNING: Some dates failed and should be reviewed before relying "
+              "on the historical coverage.")
+        for failed_date, reason in failed_dates[:20]:
+            print(f"{failed_date}: {reason}")
+
+    print("\\nHistorical backfill completed. Existing stock files were not modified.")
+    return prepared
+
+
 def download_latest_nse_bhavcopy(max_lookback_days=10):
     """Download the newest available NSE CM-UDiFF Bhavcopy ZIP.
 
     Tries recent calendar dates because NSE reports are published only on
     trading days and may appear with a delay. A file is retained only after
-    ZIP integrity, CSV schema, report date, and eight-stock coverage checks.
+    ZIP integrity, CSV schema, report date, and configured-stock coverage checks.
     """
     download_folder = BASE_DIR / "raw_downloads"
     download_folder.mkdir(parents=True, exist_ok=True)
@@ -504,10 +832,7 @@ def download_latest_nse_bhavcopy(max_lookback_days=10):
         "TckrSymb", "SctySrs", "Sgmt", "TradDt", "ClsPric",
         "OpnPric", "HghPric", "LwPric", "TtlTradgVol"
     }
-    target_stocks = {
-        "HDFCBANK", "ICICIBANK", "INFY", "ITC",
-        "LT", "RELIANCE", "SBIN", "TCS"
-    }
+    target_stocks = set(STOCK_FILES)
 
     today = datetime.now().date()
     headers = {
@@ -562,7 +887,8 @@ def download_latest_nse_bhavcopy(max_lookback_days=10):
             found = set(sample["TckrSymb"].dropna().unique())
             if found != target_stocks:
                 raise ValueError(
-                    f"Report does not contain all eight stocks. Found: {sorted(found)}"
+                    f"Report does not contain the configured stock universe. "
+                    f"Missing: {sorted(target_stocks - found)}"
                 )
 
             parsed_dates = pd.to_datetime(sample["TradDt"], errors="coerce").dropna().dt.date.unique()
@@ -647,17 +973,8 @@ def parse_nse_bhavcopy(zip_path=None):
 
     print("Original NSE rows:", len(df))
 
-    # Select our eight stocks and EQ series
-    target_stocks = [
-        "HDFCBANK",
-        "ICICIBANK",
-        "INFY",
-        "ITC",
-        "LT",
-        "RELIANCE",
-        "SBIN",
-        "TCS"
-    ]
+    # Select all configured stocks and EQ series.
+    target_stocks = set(STOCK_FILES)
 
     df = df[
         (df["TckrSymb"].isin(target_stocks)) &
@@ -665,9 +982,11 @@ def parse_nse_bhavcopy(zip_path=None):
         (df["Sgmt"] == "CM")
     ].copy()
 
-    if df["TckrSymb"].nunique() != len(target_stocks):
+    found_stocks = set(df["TckrSymb"].dropna().unique())
+    missing_stocks = target_stocks - found_stocks
+    if missing_stocks:
         raise ValueError(
-            "Not all eight target stocks were found."
+            f"Configured stocks missing from NSE report: {sorted(missing_stocks)}"
         )
 
     # Convert NSE columns to our existing column names
@@ -754,16 +1073,7 @@ def parse_nse_bhavcopy(zip_path=None):
 
 def update_stock_history(nse_df, dry_run=True):
 
-    stock_files = {
-        "HDFCBANK": BASE_DIR / "Dataset" / "HDFC.csv",
-        "ICICIBANK": BASE_DIR / "Dataset" / "ICICI.csv",
-        "INFY": BASE_DIR / "Dataset" / "Infosys.csv",
-        "ITC": BASE_DIR / "Dataset" / "ITC.csv",
-        "LT": BASE_DIR / "Dataset" / "LT.csv",
-        "RELIANCE": BASE_DIR / "Dataset" / "RELIANCE.csv",
-        "SBIN": BASE_DIR / "Dataset" / "SBI.csv",
-        "TCS": BASE_DIR / "Dataset" / "TCS.csv"
-    }
+    stock_files = STOCK_FILES
 
     report_date = pd.to_datetime(nse_df["Date"].iloc[0])
 
@@ -772,7 +1082,7 @@ def update_stock_history(nse_df, dry_run=True):
     print("\n--- STOCK HISTORY UPDATE ---")
     print("Dry run:", dry_run)
 
-    # 1. Validate all eight files and prepare updates.
+    # 1. Validate all configured stock files and prepare updates.
     for symbol, file_path in stock_files.items():
 
         if not file_path.exists():
@@ -1255,7 +1565,24 @@ def reconcile_prediction_history():
 
 
 if __name__ == "__main__":
+    # Run historical onboarding separately from the normal daily updater:
+    #     python data_updator.py backfill
+    # The default command continues to perform the regular daily update.
+    if len(sys.argv) > 1 and sys.argv[1].lower() == "backfill":
+        download_historical_stock_data(years=5)
+        sys.exit(0)
+
     print("\\n========== STOCKSENSE AI DAILY UPDATE ==========")
+    print(f"Configured stocks ({len(STOCK_FILES)}): {', '.join(STOCK_FILES)}")
+
+    missing_stock_files = [
+        symbol for symbol, path in STOCK_FILES.items() if not path.exists()
+    ]
+    if missing_stock_files:
+        raise FileNotFoundError(
+            "Missing configured stock CSVs. Run download_historical_stock_data() "
+            f"for these symbols first: {missing_stock_files}"
+        )
 
     check_existing_files()
     inspect_csv_formats()
