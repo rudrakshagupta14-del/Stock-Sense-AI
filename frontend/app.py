@@ -423,6 +423,7 @@ with st.sidebar:
             "Stock Analysis",
             "ML Predictions",
             "Actual vs Predictions",
+            "Data Quality",
             "Model Evaluation",
             "Portfolio",
             "Risk Analytics",
@@ -2312,6 +2313,200 @@ elif page == "Risk Analytics":
         "as a signed return. Sharpe and Sortino assume a zero "
         "risk-free rate and use 252 trading days."
     )
+
+# ==========================================
+# DATA QUALITY MONITORING
+# ==========================================
+
+elif page == "Data Quality":
+
+    page_header(
+        "Data Quality Monitoring",
+        "Monitor source files, stock coverage, missing values, duplicate records and benchmark freshness",
+        "PIPELINE HEALTH"
+    )
+
+    st.caption(
+        "Read-only checks: this page inspects existing CSV files and does not modify or repair your datasets."
+    )
+
+    dataset_dir = BASE_DIR / "Dataset"
+    feature_path = FEATURES_PATH
+    nifty_path = NIFTY_PATH
+
+    def inspect_csv(path, date_candidates, close_candidates=None, duplicate_key_candidates=None):
+        result = {
+            "File": path.name,
+            "Exists": path.exists(),
+            "Rows": 0,
+            "Latest date": pd.NaT,
+            "Duplicate records": 0,
+            "Missing dates": 0,
+            "Missing close": 0,
+            "Size (KB)": np.nan,
+            "Modified": "N/A",
+            "Error": ""
+        }
+        if not path.exists():
+            result["Error"] = "File not found"
+            return result, None
+        try:
+            raw = pd.read_csv(path)
+            raw.columns = raw.columns.astype(str).str.strip()
+            result["Rows"] = len(raw)
+            result["Size (KB)"] = round(path.stat().st_size / 1024, 1)
+            result["Modified"] = pd.Timestamp(path.stat().st_mtime, unit="s").strftime("%d %b %Y %H:%M")
+            date_col = next((c for c in date_candidates if c in raw.columns), None)
+            if date_col:
+                dates = pd.to_datetime(raw[date_col], errors="coerce", dayfirst=True)
+                result["Missing dates"] = int(dates.isna().sum())
+                result["Latest date"] = dates.max()
+                raw[date_col] = dates
+                duplicate_keys = next(
+                    (keys for keys in (duplicate_key_candidates or [[date_col]]) if all(key in raw.columns for key in keys)),
+                    None
+                )
+                if duplicate_keys:
+                    valid_key_rows = raw[duplicate_keys].notna().all(axis=1)
+                    result["Duplicate records"] = int(raw.loc[valid_key_rows].duplicated(subset=duplicate_keys).sum())
+            close_col = next((c for c in (close_candidates or []) if c in raw.columns), None)
+            if close_col:
+                close = pd.to_numeric(raw[close_col].astype(str).str.replace(",", "", regex=False).str.strip(), errors="coerce")
+                result["Missing close"] = int(close.isna().sum())
+            return result, raw
+        except Exception as error:
+            result["Error"] = str(error)
+            return result, None
+
+    # Source file inventory
+    raw_files = sorted(dataset_dir.glob("*.csv")) if dataset_dir.exists() else []
+    raw_results = []
+    for raw_file in raw_files:
+        info, _ = inspect_csv(
+            raw_file,
+            ["Date", "DATE", "Trade Date", "TIMESTAMP"],
+            ["Close Price", "CLOSE", "Close", "CLOSE_PRICE"]
+        )
+        raw_results.append(info)
+    raw_inventory = pd.DataFrame(raw_results)
+
+    feature_info, feature_raw = inspect_csv(
+        feature_path, ["Date"], ["Close Price"], [["Symbol", "Date"]]
+    )
+    nifty_info, nifty_raw = inspect_csv(
+        nifty_path, ["Date", "DATE"], ["Close", "CLOSE"], [["Date"], ["DATE"]]
+    )
+
+    # Feature-level checks from the exact file used by the dashboard.
+    feature_checks = []
+    symbol_summary = pd.DataFrame()
+    missing_feature_columns = []
+    latest_feature_missing = pd.DataFrame()
+    if feature_raw is not None:
+        feature_raw.columns = feature_raw.columns.astype(str).str.strip()
+        required_base = ["Symbol", "Date", "Close Price"]
+        missing_base = [column for column in required_base if column not in feature_raw.columns]
+        missing_feature_columns = [column for column in ML_FEATURES if column not in feature_raw.columns]
+        if "Date" in feature_raw.columns:
+            feature_raw["Date"] = pd.to_datetime(feature_raw["Date"], errors="coerce", dayfirst=True)
+        if "Close Price" in feature_raw.columns:
+            feature_raw["Close Price"] = pd.to_numeric(
+                feature_raw["Close Price"].astype(str).str.replace(",", "", regex=False), errors="coerce"
+            )
+        if "Symbol" in feature_raw.columns and "Date" in feature_raw.columns:
+            duplicate_symbol_dates = int(feature_raw.duplicated(subset=["Symbol", "Date"]).sum())
+            symbol_summary = feature_raw.groupby("Symbol", dropna=False).agg(
+                Rows=("Date", "size"),
+                First_Date=("Date", "min"),
+                Latest_Date=("Date", "max"),
+                Missing_Dates=("Date", lambda values: int(values.isna().sum())),
+                Missing_Close=("Close Price", lambda values: int(values.isna().sum()))
+            ).reset_index()
+            if ML_FEATURES:
+                present_features = [column for column in ML_FEATURES if column in feature_raw.columns]
+                if present_features:
+                    latest_feature_missing = (
+                        feature_raw.sort_values("Date").groupby("Symbol", as_index=False).tail(1)
+                        [["Symbol", "Date"] + present_features].copy()
+                    )
+                    latest_feature_missing["Missing ML Features"] = latest_feature_missing[present_features].isna().sum(axis=1)
+                    latest_feature_missing = latest_feature_missing[["Symbol", "Date", "Missing ML Features"]]
+            feature_checks.append(("Duplicate Symbol-Date records", duplicate_symbol_dates))
+            feature_checks.append(("Missing required base columns", len(missing_base)))
+            feature_checks.append(("Missing expected ML feature columns", len(missing_feature_columns)))
+        else:
+            feature_checks.append(("Missing required base columns", len(missing_base)))
+
+    # KPI row
+    total_raw_files = len(raw_files)
+    available_symbols = int(feature_raw["Symbol"].nunique()) if feature_raw is not None and "Symbol" in feature_raw.columns else 0
+    latest_stock_date = pd.NaT
+    if feature_raw is not None and {"Symbol", "Date"}.issubset(feature_raw.columns):
+        latest_stock_date = pd.to_datetime(feature_raw["Date"], errors="coerce").max()
+    latest_nifty_date = nifty_info["Latest date"]
+    date_gap = (latest_stock_date.normalize() - latest_nifty_date.normalize()).days if pd.notna(latest_stock_date) and pd.notna(latest_nifty_date) else None
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Raw stock CSV files", total_raw_files)
+    k2.metric("Stocks in feature data", available_symbols)
+    k3.metric("Latest stock date", latest_stock_date.strftime("%d %b %Y") if pd.notna(latest_stock_date) else "N/A")
+    k4.metric("Latest NIFTY date", latest_nifty_date.strftime("%d %b %Y") if pd.notna(latest_nifty_date) else "N/A")
+
+    st.divider()
+    st.subheader("Source File Status")
+    source_rows = [feature_info, nifty_info]
+    source_table = pd.DataFrame(source_rows)
+    source_table["Status"] = source_table.apply(
+        lambda row: "Missing" if not row["Exists"] else ("Read error" if row["Error"] else "Available"), axis=1
+    )
+    st.dataframe(
+        source_table[["File", "Status", "Rows", "Latest date", "Duplicate records", "Missing dates", "Missing close", "Size (KB)", "Modified", "Error"]],
+        hide_index=True, use_container_width=True
+    )
+
+    st.subheader("Stock Coverage and Data Integrity")
+    if not symbol_summary.empty:
+        symbol_summary["First_Date"] = pd.to_datetime(symbol_summary["First_Date"]).dt.strftime("%d %b %Y")
+        symbol_summary["Latest_Date"] = pd.to_datetime(symbol_summary["Latest_Date"]).dt.strftime("%d %b %Y")
+        st.dataframe(symbol_summary, hide_index=True, use_container_width=True)
+        st.caption(f"Duplicate Symbol-Date records in feature data: {duplicate_symbol_dates}")
+    else:
+        st.warning("Could not build per-stock coverage: feature data is missing or does not contain Symbol and Date columns.")
+
+    if not raw_inventory.empty:
+        with st.expander("Raw stock CSV inventory", expanded=False):
+            st.dataframe(raw_inventory, hide_index=True, use_container_width=True)
+    elif not dataset_dir.exists():
+        st.warning(f"Dataset folder not found: {dataset_dir}")
+    else:
+        st.warning("No CSV files found in the Dataset folder.")
+
+    st.subheader("ML Feature Readiness")
+    if missing_feature_columns:
+        st.warning(f"Missing {len(missing_feature_columns)} expected ML feature columns: {', '.join(missing_feature_columns)}")
+    elif feature_raw is not None:
+        st.success(f"All {len(ML_FEATURES)} expected ML feature columns are present in the feature dataset.")
+    if not latest_feature_missing.empty:
+        st.dataframe(latest_feature_missing, hide_index=True, use_container_width=True)
+        total_latest_missing = int(latest_feature_missing["Missing ML Features"].sum())
+        if total_latest_missing:
+            st.warning(f"Latest stock rows contain {total_latest_missing} missing ML feature values in total. Check these before generating predictions.")
+        else:
+            st.success("All expected ML feature values are populated on the latest row for every stock.")
+
+    st.subheader("Benchmark Freshness")
+    if pd.notna(latest_stock_date) and pd.notna(latest_nifty_date):
+        if latest_stock_date.normalize() == latest_nifty_date.normalize():
+            st.success("NIFTY 50 and stock feature data share the same latest date.")
+        else:
+            st.warning(
+                f"Latest stock feature date is {latest_stock_date:%d %b %Y}, while NIFTY 50 is {latest_nifty_date:%d %b %Y}. "
+                "The dates differ; confirm whether the benchmark file has been updated before relying on benchmark-derived features."
+            )
+    else:
+        st.warning("Could not compare benchmark freshness because one or both datasets have no valid dates.")
+
+    st.caption("This monitor reports checks only. It does not edit, delete, append or repair any source data.")
 
 # ==========================================
 # REMAINING PAGE PLACEHOLDERS
