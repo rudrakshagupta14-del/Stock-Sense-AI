@@ -943,36 +943,43 @@ def update_nifty_history(dry_run=True):
     old_df = pd.read_csv(nifty_path)
     old_df.columns = old_df.columns.astype(str).str.strip()
 
-    # NSE's downloaded file uses DATE/OPEN/HIGH/LOW/CLOSE (with a trailing
-    # space after CLOSE in this particular export) and has no Index Name field.
+    # Normalize NSE NIFTY export headers. The export may use either
+    # uppercase headers (DATE, OPEN, ...) or title-case headers (Date, Open, ...),
+    # and may include extra fields such as Shares Traded and Turnover.
     new_df = pd.read_csv(downloaded_path)
     new_df.columns = new_df.columns.astype(str).str.strip()
-    new_df = new_df.rename(columns={
-        "DATE": "Date",
-        "OPEN": "Open",
-        "HIGH": "High",
-        "LOW": "Low",
-        "CLOSE": "Close",
-    })
 
-    if "Index Name" not in new_df.columns:
-        new_df.insert(0, "Index Name", "NIFTY 50")
+    header_map = {
+        "date": "Date",
+        "open": "Open",
+        "high": "High",
+        "low": "Low",
+        "close": "Close",
+    }
+    new_df = new_df.rename(
+        columns={
+            column: header_map[column.strip().casefold()]
+            for column in new_df.columns
+            if column.strip().casefold() in header_map
+        }
+    )
 
     required_columns = [
         "Index Name", "Date", "Open", "High", "Low", "Close"
     ]
 
-    if old_df.columns.tolist() != required_columns:
+    missing_columns = [
+        column for column in required_columns
+        if column != "Index Name" and column not in new_df.columns
+    ]
+    if missing_columns:
         raise ValueError(
-            "Existing NIFTY columns do not match expected schema. "
-            f"Found: {old_df.columns.tolist()}"
+            "Downloaded NIFTY file is missing required columns. "
+            f"Missing: {missing_columns}; found: {new_df.columns.tolist()}"
         )
 
-    if set(new_df.columns) != set(required_columns):
-        raise ValueError(
-            "Downloaded NIFTY columns could not be normalized to expected schema. "
-            f"Found: {new_df.columns.tolist()}"
-        )
+    if "Index Name" not in new_df.columns:
+        new_df.insert(0, "Index Name", "NIFTY 50")
 
     # Enforce the same column order as the existing project dataset.
     new_df = new_df[required_columns]
@@ -980,7 +987,11 @@ def update_nifty_history(dry_run=True):
     # The NSE export uses dates such as 30-Dec-26. Let pandas parse the
     # two-digit year while rejecting invalid dates.
     old_df["Date"] = pd.to_datetime(old_df["Date"], errors="coerce")
-    new_df["Date"] = pd.to_datetime(new_df["Date"], format="%d-%b-%y", errors="coerce")
+    new_df["Date"] = pd.to_datetime(
+        new_df["Date"].astype(str).str.strip().str.title(),
+        dayfirst=True,
+        errors="coerce"
+    )
 
     if old_df["Date"].isna().any() or new_df["Date"].isna().any():
         raise ValueError("Invalid dates found in NIFTY data.")
